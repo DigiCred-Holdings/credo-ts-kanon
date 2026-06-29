@@ -1,0 +1,60 @@
+{
+  "name": "@ajna-inc/kanon",
+  "main": "build/index.js",
+  "types": "build/index.d.ts",
+  "version": "0.5.4",
+  "files": [
+    "build",
+    "README.md",
+    "LICENSE",
+    ".npmvc"
+  ],
+  "license": "Apache-2.0",
+  "publishConfig": {
+    "access": "public"
+  },
+  "homepage": "https://github.com/ajna-inc/credo-ts-kanon",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ajna-inc/credo-ts-kanon.git"
+  },
+  "scripts": {
+    "build": "pnpm run clean && pnpm run compile",
+    "clean": "rimraf ./build",
+    "compile": "tsc -p tsconfig.build.json",
+    "prepublishOnly": "pnpm run build",
+    "test": "jest",
+    "prepack": "npmvc attest --registry https://npmvc.com"
+  },
+  "dependencies": {
+    "@ajna-inc/kanon-sdk": "0.1.10",
+    "@credo-ts/anoncreds": "^0.5.17",
+    "@credo-ts/core": "^0.5.17",
+    "class-transformer": "0.5.1",
+    "class-validator": "0.14.1",
+    "ethers": "^6.13.0",
+    "rxjs": "^7.8.0",
+    "tsyringe": "^4.8.0"
+  },
+  "peerDependencies": {
+    "@credo-ts/anoncreds": "^0.5.17",
+    "@credo-ts/core": "^0.5.17"
+  },
+  "devDependencies": {
+    "rimraf": "^4.0.7",
+    "typescript": "~5.5.2"
+  },
+  "publisher": "did:key:z6MkhJ5YBSdBLHHJbji45kiJnRdLUDPuTVi7dP84MjSuEuco",
+  "keywords": [
+    "credo",
+    "credo-ts",
+    "aries",
+    "anoncreds",
+    "kanon",
+    "ssi",
+    "did",
+    "vc",
+    "evm",
+    "vdr"
+  ]
+}

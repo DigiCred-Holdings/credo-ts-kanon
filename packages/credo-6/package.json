@@ -1,0 +1,70 @@
+{
+  "name": "@ajna-inc/kanon",
+  "version": "0.6.4",
+  "type": "module",
+  "main": "./build/index.js",
+  "types": "./build/index.d.ts",
+  "module": "./build/index.js",
+  "description": "Credo (Aries TS) plugin that uses the Kanon AnonCreds VDR — drop-in for any EVM chain. Works with @credo-ts/anoncreds and @hyperledger/anoncreds-shared unmodified.",
+  "license": "Apache-2.0",
+  "author": "Ajna Inc",
+  "homepage": "https://github.com/ajna-inc/credo-ts-kanon",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ajna-inc/credo-ts-kanon.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": {
+      "types": "./build/index.d.ts",
+      "import": "./build/index.js",
+      "default": "./build/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "build",
+    "README.md",
+    "LICENSE",
+    ".npmvc"
+  ],
+  "scripts": {
+    "build": "tsdown --config-loader unconfig",
+    "clean": "rimraf ./build",
+    "prepublishOnly": "pnpm run build",
+    "prepack": "npmvc attest --registry https://npmvc.com"
+  },
+  "dependencies": {
+    "@ajna-inc/kanon-sdk": "0.1.10",
+    "@credo-ts/anoncreds": "^0.6.1",
+    "@credo-ts/core": "^0.6.1",
+    "@credo-ts/didcomm": "^0.6.1",
+    "class-transformer": "0.5.1",
+    "class-validator": "^0.14.1",
+    "ethers": "^6.13.0",
+    "rxjs": "^7.8.2",
+    "tsyringe": "^4.10.0"
+  },
+  "peerDependencies": {
+    "@credo-ts/anoncreds": "^0.6.1",
+    "@credo-ts/core": "^0.6.1"
+  },
+  "devDependencies": {
+    "typescript": "~5.9.3"
+  },
+  "publisher": "did:key:z6MkhJ5YBSdBLHHJbji45kiJnRdLUDPuTVi7dP84MjSuEuco",
+  "keywords": [
+    "credo",
+    "credo-ts",
+    "aries",
+    "anoncreds",
+    "kanon",
+    "ssi",
+    "did",
+    "vc",
+    "evm",
+    "vdr"
+  ]
+}
