@@ -18,7 +18,7 @@ import { KanonClientService } from '../../ledger'
 export const OriginalAnonCredsVerifierServiceSymbol = Symbol('OriginalAnonCredsVerifierService')
 
 const KANON_PREFIX = 'did:kanon:'
-const TRUSTED_DID_STATUS = new Set(['APPROVED', 'ARCHIVED'])
+const TRUSTED_DID_STATUS = new Set(['APPROVED', 'SUSPENDED', 'ARCHIVED'])
 
 function message(e: unknown): string {
   return e instanceof Error ? e.message : String(e)

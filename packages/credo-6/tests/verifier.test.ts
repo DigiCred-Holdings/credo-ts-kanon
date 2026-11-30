@@ -86,7 +86,7 @@ describe('KanonWrappedAnonCredsVerifierService (VER-001)', () => {
   })
 
   it('reads the chain on every verification', async () => {
-    const getCredDefAuthorization = vi.fn().mockResolvedValueOnce(ok).mockResolvedValueOnce({ ...ok, authorized: false, issuerOrg: 'SUSPENDED' })
+    const getCredDefAuthorization = vi.fn().mockResolvedValueOnce(ok).mockResolvedValueOnce({ ...ok, authorized: false, issuerOrg: 'REVOKED' })
     const { agentContext, service } = fakeContext({ getCredDefAuthorization })
     const verifier = new KanonWrappedAnonCredsVerifierService(inner(true), service)
     expect(await verifier.verifyProof(agentContext, proofOptions([CRED_DEF_ID]))).toBe(true)
@@ -96,7 +96,7 @@ describe('KanonWrappedAnonCredsVerifierService (VER-001)', () => {
   it.each([
     ['unauthorized', { ...ok, authorized: false, schema: 'REVOKED' }],
     ['issuer DID not approved (D3)', { ...ok, authorized: false, did: 'PENDING' }],
-    ['issuer DID suspended even if the chain said authorized', { ...ok, did: 'SUSPENDED' }],
+    ['issuer DID pending even if the chain said authorized', { ...ok, did: 'PENDING' }],
     ['VDR inactive', { ...ok, vdrActive: false }],
     ['read error', { error: 'notFound', message: 'CredDefNotFound' }],
     ['internal error', { error: 'internalError', message: 'boom' }],
@@ -105,6 +105,13 @@ describe('KanonWrappedAnonCredsVerifierService (VER-001)', () => {
     const verifier = new KanonWrappedAnonCredsVerifierService(inner(true), service)
     expect(await verifier.verifyProof(agentContext, proofOptions([CRED_DEF_ID]))).toBe(false)
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('VER-001 failed'))
+  })
+
+  it('accepts a SUSPENDED issuer org and DID, since their past credentials stay valid', async () => {
+    const auth = { ...ok, issuerOrg: 'SUSPENDED', did: 'SUSPENDED', schemaOwnerOrg: 'SUSPENDED' }
+    const { agentContext, service } = fakeContext({ getCredDefAuthorization: vi.fn().mockResolvedValue(auth) })
+    const verifier = new KanonWrappedAnonCredsVerifierService(inner(true), service)
+    expect(await verifier.verifyProof(agentContext, proofOptions([CRED_DEF_ID]))).toBe(true)
   })
 
   it('accepts an ARCHIVED issuer DID and names the did layer in the failure', async () => {

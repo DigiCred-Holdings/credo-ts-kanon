@@ -928,12 +928,12 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
       }
     })
 
-    await scenario('S16', "suspended school B: its credentials fail VER-001 on both verifiers, and B can still revoke (D6, (e) SUSPENDED)", async (note) => {
+    await scenario('S16', "suspended school B: past credentials still pass VER-001 on both verifiers, and B can still revoke (D6, (e) SUSPENDED)", async (note) => {
       need(issued['B-bob']?.index !== undefined, 'B-bob active')
       await govern([setOrgStatusCall(g, orgUuid('B'), STATUS.SUSPENDED)], 'e2e: suspend school B')
       const req = diplomaRequest(credDefIds.B as string)
-      expectOutcome(note, 'B-bob on ACA-Py while B is SUSPENDED', await verifyAcapy('verifier', bob, req), false, /kanon_ver001/)
-      expectOutcome(note, 'B-bob on Credo while B is SUSPENDED', await verifyCredo(credoVerifier, bob, req), false, /VER-001/)
+      expectOutcome(note, 'B-bob on ACA-Py while B is SUSPENDED', await verifyAcapy('verifier', bob, req), true)
+      expectOutcome(note, 'B-bob on Credo while B is SUSPENDED', await verifyCredo(credoVerifier, bob, req), true)
       await revoke('B', issued['B-bob'].credExId)
       note('school B revoked B-bob while SUSPENDED: record revoked, leafAt == 0')
     })

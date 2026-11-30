@@ -644,29 +644,25 @@ describeChain('kanon v2 and KNR-2 against a local chain', () => {
     expect(r.warning).toMatch(/VER-002 failed: kanon_rev_invalid::/)
   })
 
-  it('VER-001 reads the did layer: governance suspends the issuer DID and verification fails (D3)', async () => {
+  it('VER-001 reads the did layer: a credential issued before governance suspends the issuer DID still verifies (D3)', async () => {
     const req = await request(formats, diplomaRequest(credDefId))
     const presentation = await present(holderB, req)
     expect(await verify(req, presentation)).toBe(true)
 
     await govern(g, [setDidStatusCall(g, orgUuid, STATUS.SUSPENDED)], `suspend credo-5 DID ${orgUuid}`)
     const cd = await verifier.modules.anoncreds.getCredentialDefinition(credDefId)
-    expect(cd.credentialDefinitionMetadata).toMatchObject({ kanon: { authorization: { did: 'SUSPENDED', authorized: false } } })
-    const r = await lastVerifierWarning(() => verify(req, presentation))
-    expect(r.ok).toBe(false)
-    expect(r.warning).toMatch(/VER-001 failed: .*did SUSPENDED/)
+    expect(cd.credentialDefinitionMetadata).toMatchObject({ kanon: { authorization: { did: 'SUSPENDED', authorized: true } } })
+    expect(await verify(req, presentation)).toBe(true)
 
     await govern(g, [setDidStatusCall(g, orgUuid, STATUS.APPROVED)], `restore credo-5 DID ${orgUuid}`)
     expect(await verify(req, presentation)).toBe(true)
   })
 
-  it('the suspended issuer org still revokes B, and VER-001 rejects while suspended (D6)', async () => {
+  it('the suspended issuer org still revokes B, and VER-001 keeps its past credentials valid (D6)', async () => {
     await govern(g, [setOrgStatusCall(g, orgUuid, STATUS.SUSPENDED)], `suspend credo-5 org ${orgUuid}`)
     const req = await request(formats, diplomaRequest(credDefId))
     const presentation = await present(holderB, req)
-    const r = await lastVerifierWarning(() => verify(req, presentation))
-    expect(r.ok).toBe(false)
-    expect(r.warning).toMatch(/VER-001 failed: .*issuerOrg SUSPENDED/)
+    expect(await verify(req, presentation)).toBe(true)
 
     const [result] = await new KanonRevocationIssuer(await issuerClient(), credDefId).revoke([credentials.B.index])
     expect(result.changed).toBe(1)
