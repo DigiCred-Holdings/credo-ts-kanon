@@ -2,9 +2,15 @@
 import { anoncreds } from '@hyperledger/anoncreds-nodejs'
 import { Store, askar } from '@openwallet-foundation/askar-nodejs'
 
-import type { AnonCredsHolderService, AnonCredsProof, AnonCredsProofRequest, CreateProofOptions } from '@credo-ts/anoncreds'
+import type {
+  AnonCredsDidCommProofFormat,
+  AnonCredsHolderService,
+  AnonCredsProof,
+  AnonCredsProofRequest,
+  CreateProofOptions,
+} from '@credo-ts/anoncreds'
 import type { AgentContext } from '@credo-ts/core'
-import type { DidCommProofExchangeRecord } from '@credo-ts/didcomm'
+import type { DidCommProofExchangeRecord, DidCommProofFormatAcceptRequestOptions, DidCommProofFormatCreateReturn } from '@credo-ts/didcomm'
 import type { KanonCircuitInput, KanonProof, KanonProver } from '@ajna-inc/kanon-sdk/v2'
 
 import { randomBytes } from 'node:crypto'
@@ -223,6 +229,26 @@ interface Party {
   name: string
   agent: E2eAgent
   logger: CapturingLogger
+}
+
+// A wallet that borrows a SNARK sends its revoked credential on purpose, which Kanon auto-selection refuses to pick.
+class BorrowingProofFormat extends KanonAnonCredsProofFormatService {
+  public constructor(private readonly borrowing: () => boolean) {
+    super()
+  }
+
+  public override async acceptRequest(
+    agentContext: AgentContext,
+    options: DidCommProofFormatAcceptRequestOptions<AnonCredsDidCommProofFormat>
+  ): Promise<DidCommProofFormatCreateReturn> {
+    if (!this.borrowing() || options.proofFormats?.anoncreds !== undefined) return super.acceptRequest(agentContext, options)
+    const anoncreds = await this.selectCredentialsForRequest(agentContext, {
+      proofRecord: options.proofRecord,
+      requestAttachment: options.requestAttachment,
+      proofFormats: { anoncreds: { filterByNonRevocationRequirements: false } },
+    })
+    return super.acceptRequest(agentContext, { ...options, proofFormats: { anoncreds } })
+  }
 }
 
 let cachedDeployment: Deployment | undefined
@@ -611,7 +637,7 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
       const logger = new CapturingLogger()
       return { name, agent: makeAgent(name, port, rpcUrl, format, logger, holderProver), logger }
     }
-    alice = mk('alice', 8680, `${PIN_PROXY}/alice`, kanonFormat, prover)
+    alice = mk('alice', 8680, `${PIN_PROXY}/alice`, new BorrowingProofFormat(() => aliceBorrow !== undefined), prover)
     bob = mk('bob', 8681, `${PIN_PROXY}/bob`, kanonFormat, prover)
     carol = mk('carol', 8682, `${PIN_PROXY}/carol`, kanonFormat, prover)
     credoVerifier = mk('credo-verifier', 8683, `${PIN_PROXY}/credo-verifier`, kanonFormat)
