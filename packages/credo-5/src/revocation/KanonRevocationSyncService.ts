@@ -13,6 +13,7 @@ import {
 } from '@ajna-inc/kanon-sdk/v2'
 
 import { KanonClientService } from '../ledger'
+import { redactUrls } from '../ledger/errors'
 
 import { findRevocationRecord, findRevocationRecords, updateRevocationRecord } from './records'
 
@@ -24,7 +25,10 @@ export interface KanonCredentialRevocationStatus {
   state: KanonCredentialRevocationState
   leafIndex?: number
   syncedBlock?: number
+  /** Why the credential failed to activate. Stored with the record. */
   error?: string
+  /** Why this sync failed. Never stored, the state stays as it was. `staleHead` means the Kanon RPC is behind. */
+  syncError?: { code: string; message: string }
 }
 
 export interface KanonProofMaterial {
@@ -145,10 +149,16 @@ export class KanonRevocationSyncService {
     return this.locked(credentialId, async () => {
       const record = await findRevocationRecord(agentContext, { credentialId })
       if (record === null) return null
-      await this.sync(agentContext, record).catch((e: unknown) => {
-        agentContext.config.logger.warn(`kanon revocation sync of ${credentialId} failed: ${message(e)}`)
-      })
-      return statusOf(record)
+      try {
+        await this.sync(agentContext, record)
+        return statusOf(record)
+      } catch (e) {
+        const text = redactUrls(message(e))
+        agentContext.config.logger.warn(`kanon revocation sync of ${credentialId} failed: ${text}`)
+        const stored = await findRevocationRecord(agentContext, { credentialId })
+        if (stored === null) return null
+        return { ...statusOf(stored), syncError: { code: e instanceof KanonRevocationError ? e.code : 'rpcError', message: text } }
+      }
     })
   }
 

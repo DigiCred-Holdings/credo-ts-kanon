@@ -580,6 +580,27 @@ describe('KanonRevocationSyncService', () => {
     expect(await api.revocationStatus('cred-1')).toMatchObject({ state: 'active' })
   })
 
+  it('returns a stale RPC head as syncError and keeps the stored state, the next fresh sync clears it', async () => {
+    const chain: LiveChain = { leaves: [5n, 777n], logs: [{ index: 1, leaf: 777n, blockNumber: 11_000 }] }
+    const { ctx, sync, store, client } = liveSetup(chain)
+    await storeRecord(ctx, {})
+    expect(await sync.refresh(ctx.agentContext, 'cred-1')).toMatchObject({ state: 'active', leafIndex: 1, syncedBlock: 12_000 })
+    const before = structuredClone(stored(store))
+
+    chain.head = 12_100
+    client.getLatestBlock.mockImplementation(async () => ({ number: 12_100, timestamp: Math.floor(Date.now() / 1000) - 120 }))
+    const stale = await sync.refresh(ctx.agentContext, 'cred-1')
+    expect(stale).toEqual({ ...(await sync.status(ctx.agentContext, 'cred-1')), syncError: { code: 'staleHead', message: expect.stringContaining('the Kanon RPC is behind') } })
+    expect(stale).toMatchObject({ state: 'active', syncedBlock: 12_000 })
+    expect(stored(store)).toEqual(before)
+    expect(await sync.status(ctx.agentContext, 'cred-1')).not.toHaveProperty('syncError')
+
+    client.getLatestBlock.mockImplementation(async () => ({ number: 12_100, timestamp: Math.floor(Date.now() / 1000) }))
+    const fresh = await sync.refresh(ctx.agentContext, 'cred-1')
+    expect(fresh).toMatchObject({ state: 'active', syncedBlock: 12_100 })
+    expect(fresh).not.toHaveProperty('syncError')
+  })
+
   it('F73: a truly revoked leaf stays revoked on every read', async () => {
     const { ctx, sync } = liveSetup({ leaves: [5n, 0n], logs: [{ index: 1, leaf: 777n, blockNumber: 11_000 }] })
     await storeRecord(ctx, {})

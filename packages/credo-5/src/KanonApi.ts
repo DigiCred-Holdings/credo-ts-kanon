@@ -20,12 +20,15 @@ export class KanonApi {
     return prepareKanonProofRequest(request)
   }
 
-  /** `activating`, `active`, `revoked` or `failed`, or null for a credential with no KNR-2 record. */
+  /** `activating`, `active`, `revoked` or `failed` as last stored, or null for a credential with no KNR-2 record. */
   public async revocationStatus(credentialId: string): Promise<KanonCredentialRevocationStatus | null> {
     return this.sync.status(this.agentContext, credentialId)
   }
 
-  /** Reads the chain for one credential, or for every credential with a leaf, revoked ones included, when no id is given. */
+  /**
+   * Reads the chain for one credential, or for every credential with a leaf, revoked ones included, when no id is
+   * given. A failed read keeps the stored state and sets `syncError`, whose code `staleHead` means the Kanon RPC is behind.
+   */
   public async syncRevocation(credentialId?: string): Promise<KanonCredentialRevocationStatus[]> {
     if (credentialId === undefined) return this.sync.refreshAll(this.agentContext, { includeRevoked: true })
     const status = await this.sync.refresh(this.agentContext, credentialId)
