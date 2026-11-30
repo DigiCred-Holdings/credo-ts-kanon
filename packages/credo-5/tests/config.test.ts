@@ -1,10 +1,12 @@
 import type { AgentContext, DependencyManager } from '@credo-ts/core'
 
+import { KANON_PINNED_CIRCUITS } from '@ajna-inc/kanon-sdk/v2'
 import { AnonCredsHolderServiceSymbol, AnonCredsVerifierServiceSymbol } from '@credo-ts/anoncreds'
 import { EventEmitter } from '@credo-ts/core'
 
 import { KanonApi } from '../src/KanonApi'
 import { KanonModule } from '../src/KanonModule'
+import { SnarkjsKanonProver } from '../src'
 import { DEFAULT_REVOCATION_SYNC_INTERVAL_MS, KanonModuleConfig, type KanonModuleConfigOptions } from '../src/KanonModuleConfig'
 import { KanonClientService } from '../src/ledger'
 import { KanonRevocationSyncService } from '../src/revocation/KanonRevocationSyncService'
@@ -116,6 +118,24 @@ describe('KanonModuleConfig.revocation', () => {
     expect(c.artifactBaseUrl).toBe('https://a.example/kanon')
     expect(c.revocationSyncIntervalMs).toBe(0)
     expect(config({ revocation: { artifactBaseUrl: 'http://127.0.0.1:8080/kanon' } }).artifactBaseUrl).toBe('http://127.0.0.1:8080/kanon')
+  })
+})
+
+describe('KanonModuleConfig.revocation.prover from @ajna-inc/kanon', () => {
+  it('accepts the re-exported SnarkjsKanonProver with no proofVerifier', () => {
+    const prover = new SnarkjsKanonProver({ circuit: KANON_PINNED_CIRCUITS[0], load: vi.fn() })
+    expect(config({ revocation: { prover } }).prover).toBe(prover)
+  })
+
+  it('names the cause when the prover comes from the sdk ESM build', () => {
+    class OtherBuild {
+      public readonly circuit = KANON_PINNED_CIRCUITS[0]
+      public async prove(): Promise<never> {
+        throw new Error('not used')
+      }
+    }
+    Object.defineProperty(OtherBuild, 'name', { value: 'SnarkjsKanonProver' })
+    expect(() => config({ revocation: { prover: new OtherBuild() } })).toThrow(/needs revocation.proofVerifier.*another copy of the sdk, import it from @ajna-inc\/kanon/)
   })
 })
 

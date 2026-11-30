@@ -35,11 +35,19 @@ export {
 } from './KanonModuleConfig'
 
 export {
+  SnarkjsKanonProver,
   buildObjectId,
   buildOrgDid,
   isUuidV4,
+  kanonPoseidonFrom,
+  nodeFileLoader,
   parseDid as parseKanonDid,
   parseObjectId as parseKanonObjectId,
+  pinnedCircuit,
+  type KanonPinnedCircuit,
+  type KanonPoseidon,
+  type KanonProver,
   type ParsedKanonDid,
   type ParsedKanonObjectId,
+  type PoseidonHash,
 } from '@ajna-inc/kanon-sdk/v2'
