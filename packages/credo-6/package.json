@@ -58,6 +58,7 @@
     "@hyperledger/anoncreds-shared": "^0.3.4",
     "@openwallet-foundation/askar-nodejs": "^0.4.3",
     "@types/node": "^22.10.2",
+    "tsdown": "^0.15.12",
     "typescript": "~5.9.3",
     "vitest": "^3.2.4"
   },
