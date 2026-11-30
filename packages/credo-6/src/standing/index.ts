@@ -7,4 +7,5 @@ export {
   type KanonIssuerNotAllowedEvent,
   type KanonIssuerStanding,
   type KanonIssuerStandingReader,
+  type KanonIssuerStandingStatus,
 } from './standing'

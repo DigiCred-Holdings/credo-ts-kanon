@@ -43,7 +43,10 @@ export class KanonApi {
     return this.standing.standingOf(this.agentContext, credDefIdOrCredentialId)
   }
 
-  /** The issuer standing checked when this did:kanon offer arrived, or null for any other offer or while the check runs. */
+  /**
+   * The issuer standing checked when this did:kanon offer arrived, read again when that check could not reach the
+   * chain. Null for any other offer or while the check runs.
+   */
   public async getOfferIssuerStanding(credentialExchangeRecordId: string): Promise<KanonIssuerStanding | null> {
     return this.standing.offerStanding(this.agentContext, credentialExchangeRecordId)
   }

@@ -7,12 +7,16 @@ export enum KanonEventTypes {
   KanonIssuerNotAllowed = 'KanonIssuerNotAllowed',
 }
 
+/** `unknown` when a chain read failed and no answer read so far rules the issuer out. */
+export type KanonIssuerStandingStatus = 'allowed' | 'notAllowed' | 'unknown'
+
 export interface KanonIssuerStanding {
   credentialDefinitionId: string
   issuerId: string
+  status: KanonIssuerStandingStatus
   /**
-   * True only when the org is APPROVED with canIssue, its DID and the cred def are APPROVED, the VDR is active and
-   * VER-001 authorizes the cred def (schema and schema owner org trusted).
+   * `status === 'allowed'`: the org is APPROVED with canIssue, its DID and the cred def are APPROVED, the VDR is
+   * active and VER-001 authorizes the cred def (schema and schema owner org trusted).
    */
   allowedToIssue: boolean
   reasons: string[]
@@ -44,7 +48,10 @@ function message(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
 }
 
-/** Read failures land in `reasons` and leave `allowedToIssue` false. Only a malformed id throws. */
+/**
+ * Read failures land in `reasons` and make the standing `unknown` unless a chain answer already rules the issuer out.
+ * A `notFound` read is a chain answer. Only a malformed id throws.
+ */
 export async function readIssuerStanding(
   reader: () => Promise<KanonIssuerStandingReader>,
   credentialDefinitionId: string
@@ -56,11 +63,17 @@ export async function readIssuerStanding(
   const standing: KanonIssuerStanding = {
     credentialDefinitionId,
     issuerId: parsed.did,
+    status: 'unknown',
     allowedToIssue: false,
     reasons: [],
     checkedAt: new Date().toISOString(),
   }
   const reasons = standing.reasons
+  let unread = 0
+  const readFailed = (reason: string): void => {
+    unread += 1
+    reasons.push(reason)
+  }
   try {
     const client = await reader()
     const [auth, caps] = await Promise.all([
@@ -68,7 +81,9 @@ export async function readIssuerStanding(
       client.getOrgCapabilities(parsed.did),
     ])
     if (isKanonReadError(auth)) {
-      reasons.push(`cred def authorization could not be read (${auth.error}): ${auth.message}`)
+      const reason = `cred def authorization could not be read (${auth.error}): ${auth.message}`
+      if (auth.error === 'notFound') reasons.push(reason)
+      else readFailed(reason)
     } else {
       standing.orgStatus = auth.issuerOrg
       standing.didStatus = auth.did
@@ -83,14 +98,17 @@ export async function readIssuerStanding(
       if (!auth.authorized) reasons.push(`cred def is not authorized for VER-001 (schema ${auth.schema}, schemaOwnerOrg ${auth.schemaOwnerOrg})`)
     }
     if (isKanonReadError(caps)) {
-      reasons.push(`issuer org capabilities could not be read (${caps.error}): ${caps.message}`)
+      const reason = `issuer org capabilities could not be read (${caps.error}): ${caps.message}`
+      if (caps.error === 'notFound') reasons.push(reason)
+      else readFailed(reason)
     } else {
       standing.canIssue = caps.canIssue
       if (!caps.canIssue) reasons.push('issuer org does not have canIssue')
     }
   } catch (e) {
-    reasons.push(`chain read failed: ${message(e)}`)
+    readFailed(`chain read failed: ${message(e)}`)
   }
-  standing.allowedToIssue = reasons.length === 0
+  standing.status = reasons.length > unread ? 'notAllowed' : unread > 0 ? 'unknown' : 'allowed'
+  standing.allowedToIssue = standing.status === 'allowed'
   return standing
 }

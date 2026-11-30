@@ -169,6 +169,7 @@ describe('readIssuerStanding', () => {
     expect(standing).toMatchObject({
       credentialDefinitionId: CRED_DEF_ID,
       issuerId: DID,
+      status: 'allowed',
       allowedToIssue: true,
       reasons: [],
       orgStatus: 'APPROVED',
@@ -193,6 +194,7 @@ describe('readIssuerStanding', () => {
     [{ schemaOwnerOrg: 'REVOKED', authorized: false }, {}, 'cred def is not authorized for VER-001 (schema APPROVED, schemaOwnerOrg REVOKED)'],
   ] as const)('is not allowed when %j %j', async (auth, orgCaps, reason) => {
     const standing = await readIssuerStanding(async () => chain(auth, orgCaps) as KanonV2Client, CRED_DEF_ID)
+    expect(standing.status).toBe('notAllowed')
     expect(standing.allowedToIssue).toBe(false)
     expect(standing.reasons).toEqual([reason])
   })
@@ -210,23 +212,46 @@ describe('readIssuerStanding', () => {
     expect(standing.reasons).toEqual(['issuer org is SUSPENDED', 'issuer DID is SUSPENDED', 'issuer org does not have canIssue'])
   })
 
-  it('is not allowed, with the read error as a reason, when a read fails or the chain is down', async () => {
+  it('is unknown, not notAllowed, with the read error as a reason, when a read fails or the chain is down', async () => {
     const reads = await readIssuerStanding(
       async () =>
         ({
-          getCredDefAuthorization: vi.fn().mockResolvedValue({ error: 'notFound', message: 'no such cred def' }),
+          getCredDefAuthorization: vi.fn().mockResolvedValue({ error: 'internalError', message: 'bad answer' }),
           getOrgCapabilities: vi.fn().mockResolvedValue({ error: 'internalError', message: 'boom' }),
         }) as unknown as KanonV2Client,
       CRED_DEF_ID
     )
-    expect(reads.allowedToIssue).toBe(false)
+    expect(reads).toMatchObject({ status: 'unknown', allowedToIssue: false })
     expect(reads.reasons).toEqual([
-      'cred def authorization could not be read (notFound): no such cred def',
+      'cred def authorization could not be read (internalError): bad answer',
       'issuer org capabilities could not be read (internalError): boom',
     ])
     expect(reads.orgStatus).toBeUndefined()
-    const down = await readIssuerStanding(async () => Promise.reject(new Error('rpc down')), CRED_DEF_ID)
-    expect(down).toMatchObject({ allowedToIssue: false, reasons: ['chain read failed: rpc down'] })
+    const down = await readIssuerStanding(async () => Promise.reject(new Error('connect ECONNREFUSED 127.0.0.1:8660')), CRED_DEF_ID)
+    expect(down).toMatchObject({ status: 'unknown', allowedToIssue: false, reasons: ['chain read failed: connect ECONNREFUSED 127.0.0.1:8660'] })
+    const oneRead = await readIssuerStanding(
+      async () => ({ ...chain(), getOrgCapabilities: vi.fn().mockResolvedValue({ error: 'internalError', message: 'boom' }) }) as unknown as KanonV2Client,
+      CRED_DEF_ID
+    )
+    expect(oneRead).toMatchObject({ status: 'unknown', orgStatus: 'APPROVED' })
+  })
+
+  it('is notAllowed when one read answers with a status that rules the issuer out, even if the other read failed', async () => {
+    const standing = await readIssuerStanding(
+      async () =>
+        ({
+          ...chain({ issuerOrg: 'SUSPENDED' }),
+          getOrgCapabilities: vi.fn().mockResolvedValue({ error: 'internalError', message: 'boom' }),
+        }) as unknown as KanonV2Client,
+      CRED_DEF_ID
+    )
+    expect(standing).toMatchObject({ status: 'notAllowed', allowedToIssue: false })
+    expect(standing.reasons).toEqual(['issuer org is SUSPENDED', 'issuer org capabilities could not be read (internalError): boom'])
+    const missing = await readIssuerStanding(
+      async () => ({ ...chain(), getCredDefAuthorization: vi.fn().mockResolvedValue({ error: 'notFound', message: 'CredDefNotFound()' }) }) as unknown as KanonV2Client,
+      CRED_DEF_ID
+    )
+    expect(missing).toMatchObject({ status: 'notAllowed', reasons: ['cred def authorization could not be read (notFound): CredDefNotFound()'] })
   })
 
   it('throws for an id that is not a did:kanon cred def', async () => {
@@ -266,6 +291,23 @@ describe('credential offer warning', () => {
     expect((await w.standing.checkOffer(w.agentContext, w.record.id))?.allowedToIssue).toBe(true)
     expect(await api(w).getOfferIssuerStanding(w.record.id)).toMatchObject({ allowedToIssue: true })
     expect(w.emitted).toEqual([])
+  })
+
+  it('warns but emits no KanonIssuerNotAllowed when the chain cannot be read, and reads a stored unknown again', async () => {
+    const client = chain()
+    vi.mocked(client.getCredDefAuthorization!).mockRejectedValueOnce(new Error('connect ECONNREFUSED 127.0.0.1:8660'))
+    const w = wallet(client)
+    expect(await w.standing.checkOffer(w.agentContext, w.record.id)).toMatchObject({ status: 'unknown', allowedToIssue: false })
+    expect(w.emitted).toEqual([])
+    expect(w.warn).toHaveBeenCalledWith(expect.stringContaining('could not check the issuer standing'))
+    expect(w.warn).not.toHaveBeenCalledWith(expect.stringContaining('may not issue now'))
+
+    vi.mocked(client.getCredDefAuthorization!).mockResolvedValue({ ...approved, issuerOrg: 'SUSPENDED' })
+    expect(await api(w).getOfferIssuerStanding(w.record.id)).toMatchObject({ status: 'notAllowed', orgStatus: 'SUSPENDED' })
+    expect(w.emitted).toHaveLength(1)
+    expect(await api(w).getOfferIssuerStanding(w.record.id)).toMatchObject({ status: 'notAllowed' })
+    expect(client.getCredDefAuthorization).toHaveBeenCalledTimes(2)
+    expect(w.generic.records.size).toBe(1)
   })
 
   it('replaces the stored standing when the same exchange gets a new offer', async () => {

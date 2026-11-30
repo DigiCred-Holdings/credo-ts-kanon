@@ -43,21 +43,33 @@ export class KanonIssuerStandingService {
     return isKanonCredDefId(credDefId) ? this.standing(credDefId) : null
   }
 
+  /** The stored standing of an offer. One stored as `unknown` is read again. */
   public async offerStanding(agentContext: AgentContext, credentialExchangeRecordId: string): Promise<KanonIssuerStanding | null> {
-    return findOfferStanding(agentContext, credentialExchangeRecordId)
+    const stored = await findOfferStanding(agentContext, credentialExchangeRecordId)
+    if (stored?.status !== 'unknown') return stored
+    return this.recheck(agentContext, credentialExchangeRecordId, stored.credentialDefinitionId)
   }
 
-  /** Checks a received did:kanon offer and stores the standing apart from the exchange. Emits KanonIssuerNotAllowed when the issuer may not issue. */
+  /**
+   * Checks a received did:kanon offer and stores the standing apart from the exchange. Emits KanonIssuerNotAllowed
+   * only on a chain answer that the issuer may not issue, never when the chain could not be read.
+   */
   public async checkOffer(agentContext: AgentContext, credentialExchangeRecordId: string): Promise<KanonIssuerStanding | null> {
     const credDefId = await offeredCredDefId(agentContext, credentialExchangeRecordId)
     if (credDefId === undefined || !isKanonCredDefId(credDefId)) return null
+    return this.recheck(agentContext, credentialExchangeRecordId, credDefId)
+  }
+
+  private async recheck(agentContext: AgentContext, credentialExchangeRecordId: string, credDefId: string): Promise<KanonIssuerStanding> {
     const standing = await this.standing(credDefId)
     await saveOfferStanding(agentContext, credentialExchangeRecordId, standing)
-    if (standing.allowedToIssue) return standing
+    const reasons = standing.reasons.join(', ')
+    if (standing.status === 'unknown') {
+      agentContext.config.logger.warn(`kanon: could not check the issuer standing of credential offer ${credentialExchangeRecordId}: ${reasons}`)
+    }
+    if (standing.status !== 'notAllowed') return standing
 
-    agentContext.config.logger.warn(
-      `kanon: credential offer ${credentialExchangeRecordId} is from an issuer that may not issue now: ${standing.reasons.join(', ')}`
-    )
+    agentContext.config.logger.warn(`kanon: credential offer ${credentialExchangeRecordId} is from an issuer that may not issue now: ${reasons}`)
     agentContext.dependencyManager.resolve(EventEmitter).emit<KanonIssuerNotAllowedEvent>(agentContext, {
       type: KanonEventTypes.KanonIssuerNotAllowed,
       payload: { credentialExchangeRecordId, standing },
