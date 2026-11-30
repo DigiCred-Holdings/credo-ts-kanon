@@ -35,6 +35,9 @@ export const DID_IFACE = new Interface([
 ]);
 export const CREDDEF_IFACE = new Interface(["function setCredDefStatus(bytes16 issuerOrgId, bytes16 credDefId, uint8 to)"]);
 
+// KanonGovernor.MIN_FOR_VOTES: a proposal needs at least 2 FOR votes whatever the quorum fraction
+export const MIN_FOR_VOTES = 2;
+
 export const STATUS = { PENDING: 1, APPROVED: 2, SUSPENDED: 3, REVOKED: 4, ARCHIVED: 5 } as const;
 
 export interface OrgCaps {
@@ -89,7 +92,8 @@ export async function proposeAndExecute(
   description: string,
   voters: Signer[],
 ): Promise<bigint> {
-  if (voters.length === 0) throw new Error("proposeAndExecute needs at least one voter");
+  const distinct = new Set(await Promise.all(voters.map((v) => v.getAddress())));
+  if (distinct.size < MIN_FOR_VOTES) throw new Error(`proposeAndExecute needs at least ${MIN_FOR_VOTES} distinct voters`);
   const governor = new Contract(governorAddress, GOVERNOR_ABI, provider);
   const descriptionHash = id(description);
   const proposalId = BigInt(await governor.hashProposal(targets, values, calldatas, descriptionHash));

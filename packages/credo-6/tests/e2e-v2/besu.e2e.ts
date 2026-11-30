@@ -654,7 +654,7 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
       const quorum = Number(await kanonGov.quorumNumerator())
       const votesNeeded = Number(await kanonGov.quorum(past))
       note(`VdrRegistered in block ${logs[0].blockNumber}, tx to Kanon governor. Kanon members=${members}, quorumNumerator=${quorum}, votes needed=${votesNeeded} (D5)`)
-      check(members === 2 && quorum === 50 && votesNeeded === 1, 'Kanon governance has 2 members and one vote passes')
+      check(members === 3 && quorum === 50 && votesNeeded === 2, 'Kanon governance has 3 members and needs 2 FOR votes')
     })
 
     await scenario('S02', 'VDR governance registers schools A, B, C, a governed schema, and grants it to A and B (one proposal)', async (note) => {
