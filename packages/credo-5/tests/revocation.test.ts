@@ -25,6 +25,7 @@ import { sha256 } from 'ethers'
 import { GenericRecordsApi } from '@credo-ts/core/build/modules/generic-records'
 
 import { KanonAnonCredsProofFormatService, KanonWrappedAnonCredsHolderService } from '../src/anoncreds'
+import { KanonApi } from '../src/KanonApi'
 import { KanonModuleConfig, type KanonModuleConfigOptions } from '../src/KanonModuleConfig'
 import {
   ACTIVATION_TIMEOUT_MS,
@@ -565,6 +566,18 @@ describe('KanonRevocationSyncService', () => {
     chain.leaves = [5n, 777n, 9n]
     const { record } = await sync.proofMaterial(ctx.agentContext, 'cred-1')
     expect(record.content).toMatchObject({ state: 'active', leafIndex: 1 })
+  })
+
+  it('the timer leaves a confirmed revoked credential alone, a no-arg syncRevocation reads it again', async () => {
+    const chain: LiveChain = { leaves: [5n, 777n], logs: [{ index: 1, leaf: 777n, blockNumber: 11_000 }] }
+    const { ctx, sync, client } = liveSetup(chain)
+    await storeRecord(ctx, { state: 'revoked', leafIndex: 1, revokedConfirmed: true })
+    expect(await sync.refreshAll(ctx.agentContext)).toEqual([])
+    expect(client.getRevocationChunk).not.toHaveBeenCalled()
+
+    const api = new KanonApi(ctx.agentContext, sync, {} as never)
+    expect(await api.syncRevocation()).toEqual([expect.objectContaining({ credentialId: 'cred-1', state: 'active', leafIndex: 1, syncedBlock: 12_000 })])
+    expect(await api.revocationStatus('cred-1')).toMatchObject({ state: 'active' })
   })
 
   it('F73: a truly revoked leaf stays revoked on every read', async () => {

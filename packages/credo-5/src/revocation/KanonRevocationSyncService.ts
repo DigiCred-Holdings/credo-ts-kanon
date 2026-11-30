@@ -152,11 +152,16 @@ export class KanonRevocationSyncService {
     })
   }
 
-  public async refreshAll(agentContext: AgentContext): Promise<KanonCredentialRevocationStatus[]> {
+  /** The timer skips revoked credentials once a rescan confirmed them. `includeRevoked` reads every revoked one again. */
+  public async refreshAll(
+    agentContext: AgentContext,
+    { includeRevoked = false }: { includeRevoked?: boolean } = {}
+  ): Promise<KanonCredentialRevocationStatus[]> {
+    const revoked = await findRevocationRecords(agentContext, { state: 'revoked' })
     const records = [
       ...(await findRevocationRecords(agentContext, { state: 'activating' })),
       ...(await findRevocationRecords(agentContext, { state: 'active' })),
-      ...(await findRevocationRecords(agentContext, { state: 'revoked' })).filter((r) => r.content.revokedConfirmed !== true),
+      ...(includeRevoked ? revoked : revoked.filter((r) => r.content.revokedConfirmed !== true)),
       ...(await findRevocationRecords(agentContext, { state: 'failed' })).filter((r) => r.content.leaf !== undefined),
     ]
     const out: KanonCredentialRevocationStatus[] = []

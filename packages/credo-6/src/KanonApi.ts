@@ -25,8 +25,9 @@ export class KanonApi {
     return this.sync.status(this.agentContext, credentialId)
   }
 
+  /** Reads the chain for one credential, or for every credential with a leaf, revoked ones included, when no id is given. */
   public async syncRevocation(credentialId?: string): Promise<KanonCredentialRevocationStatus[]> {
-    if (credentialId === undefined) return this.sync.refreshAll(this.agentContext)
+    if (credentialId === undefined) return this.sync.refreshAll(this.agentContext, { includeRevoked: true })
     const status = await this.sync.refresh(this.agentContext, credentialId)
     return status === null ? [] : [status]
   }
