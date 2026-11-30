@@ -85,18 +85,101 @@ describe('KanonAnonCredsProofFormatService', () => {
     requested_predicates: {},
   }
 
-  function holderContext(): { ctx: ReturnType<typeof fakeContext>; asked: string[] } {
+  function holderContext(matches: (typeof credentialInfo)[] = [credentialInfo]): { ctx: ReturnType<typeof fakeContext>; asked: string[] } {
     const asked: string[] = []
     const ctx = fakeContext({})
+    ctx.registered.set(GenericRecordsApi, new MemoryGenericRecords())
     ctx.registered.set(AnonCredsHolderServiceSymbol, {
       generateNonce: () => '99',
       getCredentialsForProofRequest: async (_c: unknown, o: { attributeReferent: string }) => {
         asked.push(o.attributeReferent)
-        return o.attributeReferent === 'name' ? [{ credentialInfo }] : []
+        return o.attributeReferent === 'name' || o.attributeReferent === 'gpa' ? matches.map((m) => ({ credentialInfo: m })) : []
       },
     })
     return { ctx, asked }
   }
+
+  function kanonCredential(credentialId: string, updatedAt: number): typeof credentialInfo {
+    return { ...credentialInfo, credentialId, updatedAt: new Date(updatedAt) }
+  }
+
+  async function storeState(ctx: ReturnType<typeof fakeContext>, credentialId: string, state: KanonRevocationRecordContent['state']): Promise<void> {
+    await saveRevocationRecord(ctx.agentContext, {
+      version: KANON_REVOCATION_RECORD_VERSION,
+      credDefId: CRED_DEF_ID,
+      linkSecretId: 'ls',
+      blind: '1',
+      commitment: '2',
+      requestNonce: credentialId,
+      startBlock: 100,
+      state,
+      credentialId,
+      leaf: '777',
+    })
+  }
+
+  const withPredicate: AnonCredsProofRequest = {
+    ...request,
+    requested_predicates: { gpa: { name: 'gpa', p_type: '>=', p_value: 3 } },
+  }
+
+  it.each([
+    ['revoked', 'live-old'],
+    ['activating', 'live-old'],
+    ['failed', 'live-old'],
+    ['active', 'new'],
+  ] as const)('auto-selection picks the older active credential over a newer %s one of the same cred def', async (newState, expected) => {
+    const { ctx } = holderContext([kanonCredential('live-old', 1000), kanonCredential('new', 2000)])
+    await storeState(ctx, 'live-old', 'active')
+    await storeState(ctx, 'new', newState)
+    const selected = await new KanonAnonCredsProofFormatService().selectCredentialsForRequest(ctx.agentContext, {
+      proofRecord,
+      requestAttachment: attachment(withPredicate),
+    })
+    expect(selected.attributes.name.credentialId).toBe(expected)
+    expect(selected.predicates.gpa.credentialId).toBe(expected)
+    expect(selected.selfAttestedAttributes).toEqual({ kanon_nonrev: PENDING_NONREV_VALUE })
+  })
+
+  it('getCredentialsForRequest flags revoked KNR-2 credentials, drops them by default and lists live ones first', async () => {
+    const { ctx } = holderContext([kanonCredential('plain', 500), kanonCredential('live-old', 1000), kanonCredential('revoked-new', 2000)])
+    await storeState(ctx, 'live-old', 'active')
+    await storeState(ctx, 'revoked-new', 'revoked')
+    const service = new KanonAnonCredsProofFormatService()
+    const all = await service.getCredentialsForRequest(ctx.agentContext, {
+      proofRecord,
+      requestAttachment: attachment(withPredicate),
+      proofFormats: { anoncreds: { filterByNonRevocationRequirements: false } },
+    })
+    expect(all.attributes.name.map((m) => [m.credentialId, m.revoked])).toEqual([
+      ['live-old', false],
+      ['plain', undefined],
+      ['revoked-new', true],
+    ])
+    expect(all.predicates.gpa.map((m) => m.credentialId)).toEqual(['live-old', 'plain', 'revoked-new'])
+    const live = await service.getCredentialsForRequest(ctx.agentContext, { proofRecord, requestAttachment: attachment(withPredicate) })
+    expect(live.attributes.name.map((m) => m.credentialId)).toEqual(['live-old', 'plain'])
+    expect(live.predicates.gpa.map((m) => m.credentialId)).toEqual(['live-old', 'plain'])
+  })
+
+  it('auto-selection refuses to send a revoked credential when every match is revoked', async () => {
+    const { ctx } = holderContext([kanonCredential('revoked-old', 1000), kanonCredential('revoked-new', 2000)])
+    await storeState(ctx, 'revoked-old', 'revoked')
+    await storeState(ctx, 'revoked-new', 'revoked')
+    const service = new KanonAnonCredsProofFormatService()
+    await expect(service.selectCredentialsForRequest(ctx.agentContext, { proofRecord, requestAttachment: attachment(request) })).rejects.toMatchObject({
+      code: 'credential_revoked',
+    })
+    await expect(
+      service.acceptRequest(ctx.agentContext, { proofRecord, requestAttachment: attachment(request), attachmentId: 'presentation' })
+    ).rejects.toMatchObject({ code: 'credential_revoked' })
+    const anyway = await service.selectCredentialsForRequest(ctx.agentContext, {
+      proofRecord,
+      requestAttachment: attachment(request),
+      proofFormats: { anoncreds: { filterByNonRevocationRequirements: false } },
+    })
+    expect(anyway.attributes.name).toMatchObject({ credentialId: 'revoked-new', revoked: true })
+  })
 
   it('createRequest adds the kanon_nonrev referent', async () => {
     const { ctx } = holderContext()

@@ -159,7 +159,7 @@ describe.skipIf(DEPLOYMENT === undefined || !HAVE_ARTIFACTS)('kanon v2 and KNR-2
   let credDef3Id: string
   let graceSeconds: number
 
-  const credentials: Record<'A' | 'B' | 'A2' | 'A3', { holder: () => TestAgent; credentialId: string; index: number; values: Record<string, string>; credDefId: string }> =
+  const credentials: Record<'A' | 'B' | 'A2' | 'A3' | 'A4' | 'A5', { holder: () => TestAgent; credentialId: string; index: number; values: Record<string, string>; credDefId: string }> =
     {} as never
 
   function holderUrl(agent: string): string {
@@ -340,7 +340,7 @@ describe.skipIf(DEPLOYMENT === undefined || !HAVE_ARTIFACTS)('kanon v2 and KNR-2
     expect(graceSeconds).toBe(60)
   })
 
-  async function issue(name: 'A' | 'B' | 'A2' | 'A3', holder: TestAgent, forCredDef: string, values: Record<string, string>): Promise<void> {
+  async function issue(name: keyof typeof credentials, holder: TestAgent, forCredDef: string, values: Record<string, string>): Promise<void> {
     const issuerService = issuer.dependencyManager.resolve<AnonCredsIssuerService>(AnonCredsIssuerServiceSymbol)
     const holderService = holder.dependencyManager.resolve<AnonCredsHolderService>(AnonCredsHolderServiceSymbol)
     const credentialDefinition = (await holder.modules.anoncreds.getCredentialDefinition(forCredDef)).credentialDefinition as AnonCredsCredentialDefinition
@@ -629,7 +629,12 @@ describe.skipIf(DEPLOYMENT === undefined || !HAVE_ARTIFACTS)('kanon v2 and KNR-2
       requested_predicates: { adult: { name: 'age', p_type: '>=', p_value: 18, restrictions: [{ cred_def_id: credDefId }] } },
     })
     const original = holderA.dependencyManager.resolve<AnonCredsHolderService>(OriginalAnonCredsHolderServiceSymbol)
-    const selected = (await formats.selectCredentialsForRequest(holderA.context, { proofRecord, requestAttachment: next })) as AnonCredsSelectedCredentials
+    const selected = (await formats.selectCredentialsForRequest(holderA.context, {
+      proofRecord,
+      requestAttachment: next,
+      proofFormats: { anoncreds: { filterByNonRevocationRequirements: false } },
+    })) as AnonCredsSelectedCredentials
+    expect(selected.attributes.degree).toMatchObject({ credentialId: credentials.A.credentialId, revoked: true })
     const credentialDefinition = (await holderA.modules.anoncreds.getCredentialDefinition(credDefId)).credentialDefinition as AnonCredsCredentialDefinition
     const aClProof = await original.createProof(holderA.context, {
       proofRequest: next.getDataAsJson<AnonCredsProofRequest>(),
@@ -641,6 +646,33 @@ describe.skipIf(DEPLOYMENT === undefined || !HAVE_ARTIFACTS)('kanon v2 and KNR-2
     const r = await lastVerifierWarning(() => verify(next, attachmentOf(aClProof)))
     expect(r.ok).toBe(false)
     expect(r.warning).toMatch(/VER-002 failed: kanon_rev_invalid::/)
+  })
+
+  it('auto-selection skips a newer revoked credential of the same cred def and presents the older live one', async () => {
+    await issue('A4', holderA, credDefId, { name: 'Alice', degree: 'BA', age: '26' })
+    await issue('A5', holderA, credDefId, { name: 'Alice', degree: 'MA', age: '27' })
+    const [revoked] = await new KanonRevocationIssuer(await issuerClient(), credDefId).revoke([credentials.A5.index])
+    expect(revoked.changed).toBe(1)
+    expect((await holderA.modules.kanon.syncRevocation(credentials.A5.credentialId))[0]).toMatchObject({ state: 'revoked' })
+
+    const req = await request(formats, diplomaRequest(credDefId))
+    const all = await formats.getCredentialsForRequest(holderA.context, {
+      proofRecord,
+      requestAttachment: req,
+      proofFormats: { anoncreds: { filterByNonRevocationRequirements: false } },
+    })
+    expect(all.attributes.name.map((m) => [m.credentialId, m.revoked])).toEqual([
+      [credentials.A4.credentialId, false],
+      [credentials.A5.credentialId, true],
+      [credentials.A.credentialId, true],
+    ])
+    const selected = (await formats.selectCredentialsForRequest(holderA.context, { proofRecord, requestAttachment: req })) as AnonCredsSelectedCredentials
+    expect(Object.values(selected.attributes).map((m) => m.credentialId)).toEqual([credentials.A4.credentialId, credentials.A4.credentialId])
+    expect(selected.predicates.adult.credentialId).toBe(credentials.A4.credentialId)
+
+    const presentation = await present(holderA, req)
+    expect(proofOf(presentation).requested_proof.revealed_attrs.degree.raw).toBe('BA')
+    expect(await verify(req, presentation)).toBe(true)
   })
 
   it('VER-001 reads the did layer: a credential issued before governance suspends the issuer DID still verifies (D3)', async () => {
