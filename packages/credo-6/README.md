@@ -5,17 +5,18 @@
   <a href="https://www.npmjs.com/package/@ajna-inc/kanon-sdk"><img alt="sdk version" src="https://img.shields.io/npm/v/@ajna-inc/kanon-sdk?label=sdk"/></a>
 </p>
 
-Credo plugin for the **Kanon AnonCreds VDR** — runs on any EVM chain (Hyperledger Besu, Ethereum, L2s, private rollups). Drops into Credo agents unmodified, no changes to `@credo-ts/anoncreds` or `anoncreds-rs`.
+Credo plugin for the Kanon v2 AnonCreds VDR: one private Besu chain hosting many VDRs. It drops into a Credo agent without changes to `@credo-ts/anoncreds` or `anoncreds-rs`, and follows `contracts/docs/v2/CLIENT-SPEC.md`.
 
-> **Credo-ts 0.6.x build.** This package (`0.6.x`) targets `@credo-ts/core ^0.6.1` and uses the 0.6 KMS API + the split `@credo-ts/didcomm` module. If you're still on Credo-ts 0.5.x, install `@ajna-inc/kanon@^0.5` instead.
+> **Credo-ts 0.6.x build.** This package (`0.6.x`) targets `@credo-ts/core ^0.6.1` and its KMS API. For Credo-ts 0.5.x use `@ajna-inc/kanon@^0.5`.
 
 What's inside:
 
-- `did:kanon` registrar + resolver
-- `KanonAnonCredsRegistry` — AnonCreds VDR backed by the Kanon contracts
-- Wrapped `AnonCredsVerifierService` — after `verifyProof` succeeds, ANDs an on-chain `AnonCredsStatusRegistry.isRevoked(credDefId, credIdHash)` check
-- `KanonIssuanceTracker` — subscribes to `DidCommCredentialStateChanged` and writes an on-chain issuance record when issuance finalises
-- Chore-hiding helpers — `buildKanonSchema`, `buildKanonCredentialAttributes`, `buildKanonProofRequest` so schema authors and verifier authors never type `kanonCredId` by hand
+- `KanonDidRegistrar` and `KanonDidResolver` for `did:kanon:<vdr>:org:<uuid>`. A new DID is `PENDING` until VDR governance approves it (unless the VDR turned `didApprovalRequired` off), and `didRegistrationMetadata.didStatus` says which. `agent.dids.update({ did, didDocument })` rotates the key: a new Ed25519 key replaces `#key-1` through `updateDid`, the services come from `didDocument.service` (pass the resolved document to keep them), keys in `didDocument` are ignored, and the contract allows it while the DID is `PENDING` or `APPROVED`. Deactivate always fails with "not supported, DID status is changed by VDR governance". The resolver returns any DID whatever its status, with `kanon: { vdr, vdrActive, didStatus, orgStatus }` in the metadata.
+- `KanonAnonCredsRegistry`: schemas and cred defs. Ids are `<ownerDid>/anoncreds/v0/<SCHEMA|CLAIM_DEF|REV_REG_DEF>/<uuid>`. Cred defs are always non-revocable AnonCreds (no `value.revocation`). The rev reg def and status list methods fail with "not supported, did:kanon uses KANON_NONREV_V2".
+- KNR-2 revocation (`contracts/docs/v2/REVOCATION.md`): a wrapped `AnonCredsHolderService`, `KanonAnonCredsProofFormatService` and `KanonRevocationSyncService`. The holder only reads RPC.
+- A wrapped `AnonCredsVerifierService`. After the AnonCreds proof check passes it reads the latest block once and refuses a head more than 30 s old. Then, at that block and on the rpc url that served it, it runs VER-001 (every `did:kanon` cred def authorized, including its issuer DID, its VDR active, and every presented `schema_id` the cred def's schema on chain) and VER-002 (KNR-2 non-revocation for every revocable `did:kanon` cred def, whatever the request asked). Never cached. Rejects by default.
+
+v2 removed Mode A (`AnonCredsStatusRegistry`, `kanonCredId`), v1 Mode B, the issuance tracker, native `CL_ACCUM` rev reg defs and status lists, user DIDs and the v1 ids.
 
 ## Install
 
@@ -23,84 +24,124 @@ What's inside:
 pnpm add @ajna-inc/kanon@^0.6 ethers
 ```
 
-(`@ajna-inc/kanon-sdk` is pulled in transitively from npm.)
-
-### Peer dependencies
-
-- `@credo-ts/core` `^0.6.1`
-- `@credo-ts/anoncreds` `^0.6.1`
-- `@credo-ts/didcomm` `^0.6.1`
+Peer dependencies: `@credo-ts/core ^0.6.1`, `@credo-ts/anoncreds ^0.6.1`, `@credo-ts/didcomm ^0.6.1`, `@hyperledger/anoncreds-shared ^0.3.4`. Holders that prove KNR-2 in Node also need `snarkjs` and `circomlibjs` (optional dependencies of the sdk).
 
 ## Usage
 
 ```ts
-import { Agent, DidsModule } from '@credo-ts/core'
+// load the native bindings before Credo, see the note below
+import { anoncreds } from '@hyperledger/anoncreds-nodejs'
+import { askar } from '@openwallet-foundation/askar-nodejs'
+
 import { AnonCredsModule } from '@credo-ts/anoncreds'
-import {
-  KanonModule,
-  KanonAnonCredsRegistry,
-  KanonDidRegistrar,
-  KanonDidResolver,
-  buildKanonSchema,
-} from '@ajna-inc/kanon'
+import { AskarModule } from '@credo-ts/askar'
+import { Agent, DidsModule } from '@credo-ts/core'
+import { agentDependencies } from '@credo-ts/node'
+import { KanonAnonCredsRegistry, KanonDidRegistrar, KanonDidResolver, KanonModule } from '@ajna-inc/kanon'
 
 const agent = new Agent({
-  config: { /* … */ },
+  config: {},
+  dependencies: agentDependencies,
   modules: {
-    anoncreds: new AnonCredsModule({
-      registries: [new KanonAnonCredsRegistry()],
-    }),
-    dids: new DidsModule({
-      registrars: [new KanonDidRegistrar()],
-      resolvers: [new KanonDidResolver()],
-    }),
-    // KanonModule MUST come AFTER AnonCredsModule so its
-    // AnonCredsVerifierService override (on-chain status check) wins.
+    askar: new AskarModule({ askar, store: { id: 'issuer', key: process.env.STORE_KEY! } }),
+    anoncreds: new AnonCredsModule({ anoncreds, registries: [new KanonAnonCredsRegistry()] }),
+    dids: new DidsModule({ registrars: [new KanonDidRegistrar()], resolvers: [new KanonDidResolver()] }),
     kanon: new KanonModule({
-      rpcUrl: process.env.KANON_RPC_URL!,
-      privateKey: process.env.KANON_PRIVATE_KEY!,
-      // Either pass the on-chain address book (single contract for all 7
-      // registries — recommended) …
-      addressBook: process.env.KANON_ADDRESS_BOOK,
-      // … or pass a deployment inline / by file / by chainId:
-      //   deployment: { chainId, addresses: { … } }
-      //   deploymentPath: './deployments/1947.json'
-      //   chainId: 1947
-      issuerOrgId: process.env.KANON_ISSUER_ORG_ID!, // 0x<64 hex> bytes32
+      chainId: 1947,
+      rpcUrls: ['https://rpc-a.example', 'https://rpc-b.example'],
+      resolverRegistryAddress: '0x...',
+      vdr: 'wyedu',
+      privateKey: process.env.KANON_PRIVATE_KEY, // leave out for read-only mode
     }),
   },
 })
+await agent.initialize()
 
-// 1. Mint the issuer DID (once per org).
-const { didState } = await agent.dids.create({
-  method: 'kanon',
-  scope: 'org',
-  orgId: process.env.KANON_ISSUER_ORG_ID!,
-})
-const issuerDid = didState.did!
+// The org must already be registered by a VDR governance proposal, with this key as a member.
+const { didState } = await agent.dids.create({ method: 'kanon' })
+const issuerId = didState.did! // did:kanon:wyedu:org:<org uuid>
 
-// 2. Register a schema on the kanon VDR. buildKanonSchema prepends the
-//    canonical `kanonCredId` attribute so revocation works.
-await agent.modules.anoncreds.registerSchema({
-  schema: buildKanonSchema({
-    name: 'DriverLicense',
-    version: '1.0',
-    attrNames: ['fullName', 'dateOfBirth', 'licenseNumber'],
-    issuerId: issuerDid,
-  }),
-  options: { supportRevocation: false },
+const { schemaState } = await agent.modules.anoncreds.registerSchema({
+  schema: { issuerId, name: 'Diploma', version: '1.0', attrNames: ['name', 'degree'] },
+  options: {},
 })
+
+// Governance approves the DID (setDidStatus PENDING to APPROVED) before the org can register cred defs.
+const { credentialDefinitionState, registrationMetadata } = await agent.modules.anoncreds.registerCredentialDefinition({
+  credentialDefinition: { issuerId, schemaId: schemaState.schemaId!, tag: 'default' },
+  options: { supportRevocation: false, kanonRevocable: true },
+})
+// registrationMetadata.revocationRegistryDefinitionId is the KNR-2 registry the cred def points to.
 ```
 
-## What ships under the hood
+`supportRevocation: true` is refused. Revocable cred defs take at most 16 schema attributes.
 
-- `kanonCredId` attribute injection in `buildKanonSchema` / `buildKanonCredentialAttributes` / `buildKanonProofRequest`
-- Canonical hash via `@ajna-inc/kanon-sdk/anoncreds` (single source of truth)
-- On-chain calls via the SDK's contract bindings — Kanon ABIs, addresses, deployment loader all come from one place
+### KNR-2 revocation
 
-## Mode B (optional ZK)
+Issuer (tests only in Credo, production issuers are ACA-Py): read the holder commitment from `credentialRequest.entropy`, compute the leaf with the sdk `issuerLeaf` from the issued `values[*].encoded`, and insert it with the sdk `KanonRevocationIssuer`. Revoke by leaf index with `KanonRevocationIssuer.revoke`, which works in any org, DID or cred def status and while the contracts are paused.
 
-Mode B (Groth16 SNARK presentations for unlinkability) is implemented in the SDK at `@ajna-inc/kanon-sdk/zk`. Not auto-wired into this plugin yet — see the Kanon site for the integration plan.
+Holder: register the proof format and give the module a prover.
+
+```ts
+import { DidCommProofV2Protocol, DidCommProofsModule } from '@credo-ts/didcomm'
+import { KanonAnonCredsProofFormatService, KanonModule } from '@ajna-inc/kanon'
+
+new DidCommProofsModule({ proofProtocols: [new DidCommProofV2Protocol({ proofFormats: [new KanonAnonCredsProofFormatService()] })] })
+new KanonModule({ ...connection, revocation: { artifactBaseUrl: 'https://artifacts.example/kanon/v2' } })
+```
+
+- For a revocable `did:kanon` cred def the credential request carries `entropy = "kanon:hc1:<hex64 commitment>"`. The commitment, blind and request nonce are kept in a `GenericRecord`, so they are part of wallet export.
+- `agent.modules.kanon.revocationStatus(credentialId)` is `activating`, `active`, `revoked` or `failed` (no leaf after 1 hour). The module syncs on start, every `syncIntervalMs` (default 10 minutes) and before every proof. `agent.modules.kanon.syncRevocation()` syncs on demand.
+- Only a credential that never got a leaf is final. A `failed` one keeps scanning and goes `active` when its leaf is mined late. A `revoked` one is read again by `syncRevocation(credentialId)` and before a proof, so one wrong RPC answer cannot brick it. Deleting the credential deletes its KNR-2 record.
+- One presentation can prove credentials whose trees are on different circuits or VDRs. Each entry gets the prover for its own tree.
+- Proof requests need `requested_attributes.kanon_nonrev = { name: "kanon_nonrev" }` with no restrictions. `KanonAnonCredsProofFormatService.createRequest` and `acceptProposal` add it, and so does `agent.modules.kanon.prepareProofRequest(request)`. Every AnonCreds request this format service sends has it, so a stock wallet fails auto-selection even when no `did:kanon` credential is asked for. Auto-selection hides it and the holder fills it with the proof. Only the `anoncreds` proof format can carry it.
+- A request without the referent gets a CL-only presentation, which a Kanon verifier rejects and a stock verifier accepts.
+
+## Configuration
+
+| Option | Notes |
+|---|---|
+| `chainId` | Checked against `eth_chainId` of every rpc url. |
+| `rpcUrls` | Tried in order, the next one is used when one is down. `https`, or plain `http` to `localhost`, `127.0.0.1` or `[::1]` only, because the RPC is the trust root for VER-001 and VER-002. Errors and logs show only scheme, host and port of a url. |
+| `allowInsecureRpc` | Optional. `true` allows plain `http` to any host, for a private network such as an in-cluster node. |
+| `resolverRegistryAddress` | The only address you configure. Registry addresses always come from `infoOf(vdr)`, cached for at most 60 seconds. Address books and registry addresses are refused. |
+| `vdr` | Where writes go. Reads work for any VDR named in an id. |
+| `privateKey` | Optional. Without it the module is read-only and every write fails with `noSigner`. One key is one org and one DID, so a district and its schools share it. |
+| `orgUuid` | Optional. Defaults to the org the key is a member of in `vdr`. |
+| `authorizationCheck` | `reject` (default) or `warn`. `warn` only logs a failed VER-001 or VER-002 check, and the module logs a warning at start. Use it in tests only. |
+| `revocation.prover` | A `KanonProver`. A `SnarkjsKanonProver` must carry the sdk's pinned circuit for the tree's on-chain `VKEY_HASH`. React Native needs a native prover here. Any other prover needs `proofVerifier`, and its output must match the inputs and verify against the pinned vkey or it is not sent. |
+| `revocation.proofVerifier` | `({ vkey, publicSignals, proof }) => Promise<boolean>`, required with a custom `prover`. With snarkjs: `groth16.verify(JSON.parse(vkey), [...publicSignals], toSnarkjsProof(proof))`. On React Native pass the native verifier. |
+| `revocation.artifactBaseUrl` | Instead of `prover`: an `https` url (plain `http` only for localhost). The zkey and wasm are fetched on first proof and checked against the sha256 values the sdk pins for the on-chain `VKEY_HASH`. A `manifest.json` on the host is ignored. A body over 64 MiB is refused. Every proof is verified locally with the pinned vkey before it is sent. |
+| `revocation.syncIntervalMs` | Background registry sync, default 600000. `0` turns the timer off. |
+
+Failures keep the sdk error code at the start of the reason, for example `governedSchema: ...`, `issuerMismatch: ...`, `notOrgMember: ...` or `noSigner: ...`. Governed schemas are registered by a VDR governance proposal, not through this plugin.
+
+## Things to know
+
+- Only the root agent context writes through the DID registrar and the AnonCreds registry. DID create and update, `registerSchema` and `registerCredentialDefinition` from a tenant context fail with `notRootContext`, because every tenant would sign with the same `privateKey` and so the same org. `KanonClientService.writer()` has no context check, so code that resolves it directly is not covered. Reads and verification work in any context.
+- Load `@hyperledger/anoncreds-nodejs` and `@openwallet-foundation/askar-nodejs` before anything imports Credo. They register themselves into the CommonJS `*-shared` packages, and ESM importers only see the exports as they were when first imported.
+- DIDComm v1 services (`did-communication`, `IndyAgent`) are refused at create and update because the chain does not store `recipientKeys`. Use `DIDCommMessaging`. Credo 0.6 refuses a v1 service without keys, so the resolver leaves out v1 services that other clients wrote, and an update from such a resolved document drops them.
+- The resolver and the registry turn off Credo caching and local records. Status and authorization live in the metadata and must come from the chain.
+- A verifier without this module does no revocation check on `did:kanon` credentials (REVOCATION.md section 8).
+
+## Tests
+
+```sh
+pnpm test
+```
+
+Runs the unit tests (vitest). The integration test runs too when `KANON_V2_DEPLOYMENT` is set and the dev circuit build exists in `../../../contracts/build/circom/v2` (`contracts/circom/v2/build.sh`). It needs a hardhat node with the v2 contracts, and drives VDR governance through the helpers in `sdk/test/v2/governance.ts`:
+
+```sh
+# in ../../../contracts (add localhost: { url: process.env.KANON_LOCAL_RPC_URL } to hardhat.config.ts for a port other than 8545)
+npx hardhat node --port 8545 &
+npx hardhat run scripts/v2/deploy-local.ts --network localhost
+
+# here
+KANON_V2_DEPLOYMENT=../../../contracts/deployments/v2/31337.json KANON_V2_RPC_URL=http://127.0.0.1:8545 pnpm test
+```
+
+The integration test runs an issuer, two holders and a verifier as in-process Askar agents with real `anoncreds-rs` and the dev zkey: PENDING DID and governance approval, KNR-2 cred defs, issue, activate, prove and verify through the proof format service, the binding attacks, one presentation over trees on two circuits, a proof started from a holder proposal, a stale root after grace, the opt-in checks, the DID and org VER-001 layers, revoke while suspended, and a provider spy that shows holders send no transaction.
 
 ## License
 
