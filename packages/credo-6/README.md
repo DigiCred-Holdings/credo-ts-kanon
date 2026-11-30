@@ -110,10 +110,11 @@ new KanonModule({ ...connection, revocation: { artifactBaseUrl: 'https://artifac
 | `privateKey` | Optional. Without it the module is read-only and every write fails with `noSigner`. One key is one org and one DID, so a district and its schools share it. |
 | `orgUuid` | Optional. Defaults to the org the key is a member of in `vdr`. |
 | `authorizationCheck` | `reject` (default) or `warn`. `warn` only logs a failed VER-001 or VER-002 check, and the module logs a warning at start. Use it in tests only. |
-| `revocation.prover` | A `KanonProver`. A `SnarkjsKanonProver` must carry the sdk's pinned circuit for the tree's on-chain `VKEY_HASH`. React Native needs a native prover here. Any other prover needs `proofVerifier`, and its output must match the inputs and verify against the pinned vkey or it is not sent. |
+| `revocation.prover` | A `KanonProver`. A `SnarkjsKanonProver` must carry the sdk's pinned circuit for the tree's on-chain `VKEY_HASH`. React Native needs a native prover here, and `revocation.poseidon`. Any other prover needs `proofVerifier`, and its output must match the inputs and verify against the pinned vkey or it is not sent. |
 | `revocation.proofVerifier` | `({ vkey, publicSignals, proof }) => Promise<boolean>`, required with a custom `prover`. With snarkjs: `groth16.verify(JSON.parse(vkey), [...publicSignals], toSnarkjsProof(proof))`. On React Native pass the native verifier. |
 | `revocation.artifactBaseUrl` | Instead of `prover`: an `https` url (plain `http` only for localhost). The zkey and wasm are fetched on first proof and checked against the sha256 values the sdk pins for the on-chain `VKEY_HASH`. A `manifest.json` on the host is ignored. A body over 64 MiB is refused. Every proof is verified locally with the pinned vkey before it is sent. |
 | `revocation.syncIntervalMs` | Background registry sync, default 600000. `0` turns the timer off. |
+| `revocation.poseidon` | A `KanonPoseidon` (build one from any Poseidon hash with `kanonPoseidonFrom(hash)`) or an async loader of one, used by holders and verifiers instead of circomlibjs. Checked against the Kanon vectors before first use, a mismatch fails with `poseidonMismatch`. circomlibjs needs WebAssembly, so React Native (Hermes) must set it. |
 
 Failures keep the sdk error code at the start of the reason, for example `governedSchema: ...`, `issuerMismatch: ...`, `notOrgMember: ...` or `noSigner: ...`. Governed schemas are registered by a VDR governance proposal, not through this plugin.
 

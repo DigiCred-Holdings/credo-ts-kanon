@@ -1,4 +1,4 @@
-import type { KanonProver } from '@ajna-inc/kanon-sdk/v2'
+import type { KanonPoseidon, KanonProver } from '@ajna-inc/kanon-sdk/v2'
 
 import { SnarkjsKanonProver, isUuidV4, isValidVdrName } from '@ajna-inc/kanon-sdk/v2'
 import { isAddress } from 'ethers'
@@ -26,6 +26,11 @@ export interface KanonRevocationOptions {
   artifactBaseUrl?: string
   /** Background registry sync. 0 turns the timer off. */
   syncIntervalMs?: number
+  /**
+   * Poseidon for holders and verifiers, or a loader for it, checked against the Kanon vectors before first use. The
+   * default is circomlibjs, which needs WebAssembly, so React Native (Hermes) must set it, e.g. `kanonPoseidonFrom(hash)`.
+   */
+  poseidon?: KanonPoseidon | (() => Promise<KanonPoseidon>)
 }
 
 export interface KanonModuleConfigOptions {
@@ -129,6 +134,10 @@ export class KanonModuleConfig {
     if (revocation.prover !== undefined && !(revocation.prover instanceof SnarkjsKanonProver) && revocation.proofVerifier === undefined) {
       throw new Error('KanonModuleConfig: a custom revocation.prover needs revocation.proofVerifier, so its proofs are checked against the pinned vkey')
     }
+    const poseidon = revocation.poseidon as unknown
+    if (poseidon !== undefined && typeof poseidon !== 'function' && typeof (poseidon as { hash?: unknown } | null)?.hash !== 'function') {
+      throw new Error('KanonModuleConfig: revocation.poseidon must be a KanonPoseidon (see kanonPoseidonFrom) or a function that loads one')
+    }
     if (revocation.artifactBaseUrl !== undefined && !ARTIFACT_URL_RE.test(revocation.artifactBaseUrl)) {
       throw new Error(`KanonModuleConfig: revocation.artifactBaseUrl must be an https url (http only for localhost), got ${String(revocation.artifactBaseUrl)}`)
     }
@@ -184,6 +193,10 @@ export class KanonModuleConfig {
 
   public get artifactBaseUrl(): string | undefined {
     return this.options.revocation?.artifactBaseUrl?.replace(/\/+$/, '')
+  }
+
+  public get poseidon(): KanonPoseidon | (() => Promise<KanonPoseidon>) | undefined {
+    return this.options.revocation?.poseidon
   }
 
   public get revocationSyncIntervalMs(): number {

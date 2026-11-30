@@ -32,7 +32,6 @@ import {
   credDefFeltOf,
   credentialLeaf,
   isKanonReadError,
-  loadKanonPoseidon,
   parseObjectId,
   splitLinkSecret,
 } from '@ajna-inc/kanon-sdk/v2'
@@ -44,6 +43,7 @@ import { KanonClientService } from '../../ledger'
 import { KanonProverProvider } from '../../revocation/KanonProverProvider'
 import { KanonRevocationSyncService } from '../../revocation/KanonRevocationSyncService'
 import { NO_REVOCABLE_CREDENTIALS, hasNonRevReferent } from '../../revocation/proofRequest'
+import { kanonPoseidon } from '../../revocation/poseidon'
 import {
   KANON_REVOCATION_CREDENTIAL_METADATA_KEY,
   KANON_REVOCATION_RECORD_VERSION,
@@ -125,7 +125,7 @@ export class KanonWrappedAnonCredsHolderService implements AnonCredsHolderServic
     if (options.useLegacyProverDid === true) throw new KanonRevocationError('invalidRequest', 'did:kanon cred defs never use a legacy prover_did')
 
     const linkSecret = await this.linkSecretFor(agentContext, options.linkSecretId)
-    const secret = createHolderCommitment(await loadKanonPoseidon(), linkSecret.value)
+    const secret = createHolderCommitment(await kanonPoseidon(this.clientService.config), linkSecret.value)
     const startBlock = await activationStartBlock(client)
 
     // Same create call as AnonCredsRsHolderService.createCredentialRequest (@credo-ts/anoncreds 0.5.19), with Kanon entropy.
@@ -180,7 +180,7 @@ export class KanonWrappedAnonCredsHolderService implements AnonCredsHolderServic
       if (values === undefined) throw new KanonRevocationError('unsupportedCredential', 'KNR-2 needs the AnonCreds credential with its encoded values')
       c.attrNames = [...options.schema.attrNames]
       c.encodedValues = Object.fromEntries(Object.entries(values).map(([name, v]) => [name, v.encoded]))
-      c.leaf = credentialLeaf(await loadKanonPoseidon(), {
+      c.leaf = credentialLeaf(await kanonPoseidon(this.clientService.config), {
         credDefId: c.credDefId,
         attrNames: c.attrNames,
         encodedValues: c.encodedValues,
@@ -242,7 +242,7 @@ export class KanonWrappedAnonCredsHolderService implements AnonCredsHolderServic
     let value = NO_REVOCABLE_CREDENTIALS
     if (credentials.length > 0) {
       const prover: KanonProver = { prove: (input) => (proverByCredDef.get(input.credDefFelt.toString()) as KanonProver).prove(input) }
-      value = (await createNonRevocationPresentation(prover, await loadKanonPoseidon(), { nonce: proofRequest.nonce, credentials })).encoded
+      value = (await createNonRevocationPresentation(prover, await kanonPoseidon(this.clientService.config), { nonce: proofRequest.nonce, credentials })).encoded
     }
     return this.inner.createProof(agentContext, {
       ...options,

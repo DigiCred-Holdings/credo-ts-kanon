@@ -7,13 +7,13 @@ import {
   headLagFailure,
   isKanonReadError,
   kanonCredentialIds,
-  loadKanonPoseidon,
   parseObjectId,
   schemaBindingFailures,
   verifyNonRevocationPresentation,
 } from '@ajna-inc/kanon-sdk/v2'
 
 import { KanonClientService } from '../../ledger'
+import { kanonPoseidon } from '../../revocation/poseidon'
 
 export const OriginalAnonCredsVerifierServiceSymbol = Symbol('OriginalAnonCredsVerifierService')
 
@@ -140,7 +140,7 @@ export class KanonWrappedAnonCredsVerifierService implements AnonCredsVerifierSe
       try {
         const result = await verifyNonRevocationPresentation(
           client,
-          await loadKanonPoseidon(),
+          await kanonPoseidon(this.clientService.config),
           options.proofRequest as unknown as AnonCredsProofRequestLike,
           options.proof as unknown as AnonCredsPresentationLike,
           { head }

@@ -8,13 +8,13 @@ import {
   KanonRevocationError,
   LOG_PAGE_BLOCKS,
   chunkIndexOf,
-  loadKanonPoseidon,
   syncCredential,
 } from '@ajna-inc/kanon-sdk/v2'
 
 import { KanonClientService } from '../ledger'
 import { redactUrls } from '../ledger/errors'
 
+import { kanonPoseidon } from './poseidon'
 import { findRevocationRecord, findRevocationRecords, updateRevocationRecord } from './records'
 
 export const ACTIVATION_TIMEOUT_MS = 60 * 60 * 1000
@@ -205,7 +205,7 @@ export class KanonRevocationSyncService {
     const c = record.content
     if (c.leaf === undefined) return null
     const client = await this.clientService.client()
-    const poseidon = await loadKanonPoseidon()
+    const poseidon = await kanonPoseidon(this.clientService.config)
     const leaf = BigInt(c.leaf)
 
     if (c.leafIndex !== undefined) {
