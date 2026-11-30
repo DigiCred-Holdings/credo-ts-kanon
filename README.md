@@ -32,6 +32,7 @@ Both packages expose the same surface and follow the Kanon v2 client spec (`cont
 - `KanonDidRegistrar` and `KanonDidResolver` for `did:kanon:<vdr>:org:<uuid>`, with `kanon: { vdr, vdrActive, didStatus, orgStatus }` in the DID metadata
 - `KanonAnonCredsRegistry`, the full Credo `AnonCredsRegistry`: schemas, cred defs, rev reg defs and timestamped status lists, all on chain
 - Wrapped `AnonCredsVerifierService` (VER-001 and VER-002). After `verifyProof` succeeds it reads the latest block once and refuses a head more than 30 s old. At that block, on the rpc url that served it, every `did:kanon` cred def must be authorized on chain with its VDR active, every presented `schema_id` must be the cred def's schema on chain, and every revocable cred def must pass KNR-2 non-revocation. Rejects by default. `authorizationCheck: 'warn'` only logs a failed VER-001 or VER-002 check and logs a warning at start (tests only)
+- Holder issuer warning: `agent.modules.kanon.getIssuerStanding(...)`, plus `getOfferIssuerStanding(exchangeId)` and a `KanonIssuerNotAllowed` event when a `did:kanon` issuer may not issue now. It never blocks an offer or changes verification
 - `KanonModule` config is `{ chainId, rpcUrls, resolverRegistryAddress, vdr, privateKey? }`. No key means read-only mode. One key is one org and one DID, and only the root agent context writes through the DID registrar and AnonCreds registry (a tenant context gets `notRootContext`, `KanonClientService.writer()` itself is not guarded). `rpcUrls` must be `https`, or `http` to localhost, unless `allowInsecureRpc: true`
 
 v2 removed Mode A (`AnonCredsStatusRegistry`, `kanonCredId`), Mode B (Groth16), the issuance tracker, the `buildKanon*` helpers, user DIDs and the v1 ids.
@@ -44,6 +45,7 @@ Only the credo-ts-version-specific API translations:
 |---|---|
 | `src/dids/KanonDidRegistrar.ts` | `agentContext.wallet.createKey({ keyType: Ed25519 })` in 0.5, `Kms.KeyManagementApi.createKey({ type: { kty: 'OKP', crv: 'Ed25519' } })` plus `keys: [{ kmsKeyId, didDocumentRelativeKeyId }]` on the `DidRecord` in 0.6 (KMS migration). Both refuse `did-communication` and `IndyAgent` services at create and update, because the chain does not hold `recipientKeys` |
 | `src/dids/KanonDidResolver.ts` | `toCredoDidDocument`, also used by the registrar. 0.5 builds `service` entries itself: `DidDocumentService` for most types, `DidCommV1Service` or `IndyAgentService` with empty `recipientKeys` for DIDComm v1 types, since Credo 0.5 validates and reads `recipientKeys` on those. 0.6 refuses even an empty `recipientKeys`, so it leaves DIDComm v1 services out |
+| `src/standing/KanonIssuerStandingService.ts`, `tests/standing.test.ts` | The offer hook uses `CredentialsApi`, `CredentialRepository` and `CredentialStateChanged` from `@credo-ts/core` in 0.5, and the `DidComm*` versions from `@credo-ts/didcomm` in 0.6 |
 | `package.json`, tests | credo-5 builds with `tsc` and tests with jest, credo-6 builds with tsdown and tests with vitest (Credo 0.6 ships ESM only) |
 
 Source files outside those two are byte-identical between the two builds. Updates that aren't credo-version-specific land in both packages.

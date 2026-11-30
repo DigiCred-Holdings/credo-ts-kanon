@@ -14,6 +14,7 @@ import { KanonModuleConfig, type KanonModuleConfigOptions } from './KanonModuleC
 import { KanonClientService } from './ledger'
 import { KanonProverProvider } from './revocation/KanonProverProvider'
 import { KanonRevocationSyncService } from './revocation/KanonRevocationSyncService'
+import { KanonIssuerStandingService } from './standing'
 
 export class KanonModule implements Module {
   public readonly config: KanonModuleConfig
@@ -29,6 +30,7 @@ export class KanonModule implements Module {
     dependencyManager.registerInstance(KanonClientService, clientService)
     dependencyManager.registerInstance(KanonRevocationSyncService, new KanonRevocationSyncService(clientService))
     dependencyManager.registerInstance(KanonProverProvider, new KanonProverProvider(this.config))
+    dependencyManager.registerInstance(KanonIssuerStandingService, new KanonIssuerStandingService(clientService))
   }
 
   // Wrapping happens here because every module's register runs before any initialize, so AnonCredsModule's
@@ -62,10 +64,12 @@ export class KanonModule implements Module {
     }
 
     sync.start(agentContext)
+    dm.resolve(KanonIssuerStandingService).start(agentContext)
   }
 
   public async shutdown(agentContext: AgentContext): Promise<void> {
     agentContext.dependencyManager.resolve(KanonRevocationSyncService).stop()
+    agentContext.dependencyManager.resolve(KanonIssuerStandingService).stop(agentContext)
     await agentContext.dependencyManager.resolve(KanonClientService).destroy()
   }
 }

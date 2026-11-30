@@ -21,6 +21,8 @@ export { KanonClientService } from './ledger'
 
 export * from './revocation'
 
+export * from './standing'
+
 export { KanonApi } from './KanonApi'
 export { KanonModule } from './KanonModule'
 export {

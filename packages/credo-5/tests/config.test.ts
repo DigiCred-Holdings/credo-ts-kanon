@@ -1,6 +1,7 @@
 import type { AgentContext, DependencyManager } from '@credo-ts/core'
 
 import { AnonCredsHolderServiceSymbol, AnonCredsVerifierServiceSymbol } from '@credo-ts/anoncreds'
+import { EventEmitter } from '@credo-ts/core'
 
 import { KanonApi } from '../src/KanonApi'
 import { KanonModule } from '../src/KanonModule'
@@ -149,6 +150,7 @@ describe('KanonModule', () => {
     const registered = new Map<unknown, unknown>([
       [AnonCredsVerifierServiceSymbol, { verifyProof: vi.fn() }],
       [AnonCredsHolderServiceSymbol, {}],
+      [EventEmitter, { on: vi.fn(), off: vi.fn() }],
     ])
     const dependencyManager = {
       registerInstance: (token: unknown, value: unknown): void => void registered.set(token, value),
@@ -160,6 +162,7 @@ describe('KanonModule', () => {
     module.register(dependencyManager as unknown as DependencyManager)
     await module.initialize(agentContext)
     ;(registered.get(KanonRevocationSyncService) as KanonRevocationSyncService).stop()
+    expect((registered.get(EventEmitter) as { on: ReturnType<typeof vi.fn> }).on).toHaveBeenCalledTimes(1)
     const startWarnings = logger.warn.mock.calls.filter(([m]) => String(m).includes("authorizationCheck is 'warn'"))
     expect(startWarnings).toHaveLength(warnings)
     if (warnings > 0) expect(startWarnings[0][0]).toMatch(/VER-001 \(authorization\) and VER-002 \(revocation\)/)
