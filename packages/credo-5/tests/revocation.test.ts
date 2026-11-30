@@ -463,7 +463,7 @@ describe('KanonRevocationSyncService', () => {
     expect(pages[0]).toEqual([100, 5099])
     expect(pages.every(([from, to]) => (to as number) - (from as number) < 5000)).toBe(true)
     expect(client.getRevocationLeaf).not.toHaveBeenCalled()
-    expect(client.getRevocationChunk).toHaveBeenCalledWith(CRED_DEF_ID, 0, undefined)
+    expect(client.getRevocationChunk).toHaveBeenCalledWith(CRED_DEF_ID, 0)
 
     const { synced, record } = await sync.proofMaterial(ctx.agentContext, 'cred-1')
     expect(record.content.circuit).toBe(1)
@@ -587,6 +587,62 @@ describe('KanonRevocationSyncService', () => {
     expect(client.findLeafInserted.mock.calls[0][1]).toBe(50)
     const { synced } = await sync.proofMaterial(ctx.agentContext, 'cred-1')
     expect(rootFromPath(poseidon, 3, 777n, synced.path)).toBe(synced.root)
+  })
+
+  it('F73: a forged LeafInserted that names a revoked index does not pin the credential there, the next sync moves it to its live index', async () => {
+    const chain: LiveChain = { leaves: [5n, 0n, 777n], logs: [{ index: 1, leaf: 777n, blockNumber: 11_000 }] }
+    const { ctx, sync, store, client } = liveSetup(chain)
+    await storeRecord(ctx, { issuedStartBlock: 50 })
+    expect(await sync.refresh(ctx.agentContext, 'cred-1')).toMatchObject({ state: 'revoked', leafIndex: 1 })
+    expect(stored(store).revokedConfirmed).toBeUndefined()
+
+    chain.logs = [{ index: 2, leaf: 777n, blockNumber: 11_000 }]
+    client.findLeafInserted.mockClear()
+    expect(await sync.refreshAll(ctx.agentContext)).toEqual([expect.objectContaining({ state: 'active', leafIndex: 2 })])
+    expect(client.findLeafInserted.mock.calls[0][1]).toBe(50)
+    expect(stored(store).revokedConfirmed).toBeUndefined()
+    const { synced } = await sync.proofMaterial(ctx.agentContext, 'cred-1')
+    expect(rootFromPath(poseidon, 2, 777n, synced.path)).toBe(synced.root)
+  })
+
+  it('F73: activation skips a forged log whose slot is 0 or another leaf when the live log is also there', async () => {
+    const chain: LiveChain = {
+      leaves: [5n, 0n, 6n, 777n],
+      logs: [
+        { index: 1, leaf: 777n, blockNumber: 10_000 },
+        { index: 2, leaf: 777n, blockNumber: 10_500 },
+        { index: 3, leaf: 777n, blockNumber: 11_000 },
+      ],
+    }
+    const { ctx, sync } = liveSetup(chain)
+    await storeRecord(ctx, {})
+    expect(await sync.refresh(ctx.agentContext, 'cred-1')).toMatchObject({ state: 'active', leafIndex: 3 })
+  })
+
+  it('F73: a revoked credential is rescanned once, then the timer leaves it alone', async () => {
+    const { ctx, sync, store, client } = liveSetup({ leaves: [5n, 0n], logs: [{ index: 1, leaf: 777n, blockNumber: 11_000 }] })
+    await storeRecord(ctx, {})
+    await sync.refresh(ctx.agentContext, 'cred-1')
+    expect(client.findLeafInserted).toHaveBeenCalledTimes(3)
+    expect(await sync.refreshAll(ctx.agentContext)).toEqual([expect.objectContaining({ state: 'revoked', leafIndex: 1 })])
+    expect(client.findLeafInserted).toHaveBeenCalledTimes(6)
+    expect(stored(store).revokedConfirmed).toBe(true)
+    expect(await sync.refreshAll(ctx.agentContext)).toEqual([])
+    expect(await sync.refresh(ctx.agentContext, 'cred-1')).toMatchObject({ state: 'revoked', leafIndex: 1 })
+    expect(client.findLeafInserted).toHaveBeenCalledTimes(6)
+  })
+
+  it('takes the circuit from the registryOf read checked against the chunk, on every sync', async () => {
+    const chain: LiveChain = { leaves: [5n, 777n], logs: [{ index: 1, leaf: 777n, blockNumber: 11_000 }] }
+    const { ctx, sync, store, client } = liveSetup(chain)
+    const honest = client.getRevocationRegistryState.getMockImplementation() as (...args: unknown[]) => Promise<Record<string, unknown>>
+    client.getRevocationRegistryState.mockImplementationOnce(async (...args: unknown[]) => ({ ...(await honest(...args)), circuit: 7 }))
+    await storeRecord(ctx, {})
+    await sync.refresh(ctx.agentContext, 'cred-1')
+    expect(stored(store).circuit).toBe(7)
+    await sync.refresh(ctx.agentContext, 'cred-1')
+    expect(stored(store).circuit).toBe(1)
+    expect(client.getRevocationRegistryState.mock.calls.every((c) => c[1] === 12_000)).toBe(true)
   })
 
   it('F73: a credential failed on a leaf mismatch at activation recovers once the RPC answers honestly', async () => {
