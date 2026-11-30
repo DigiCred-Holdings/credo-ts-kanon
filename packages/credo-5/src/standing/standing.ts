@@ -10,13 +10,19 @@ export enum KanonEventTypes {
 export interface KanonIssuerStanding {
   credentialDefinitionId: string
   issuerId: string
-  /** True only when the org is APPROVED with canIssue, its DID is APPROVED and the cred def is APPROVED. */
+  /**
+   * True only when the org is APPROVED with canIssue, its DID and the cred def are APPROVED, the VDR is active and
+   * VER-001 authorizes the cred def (schema and schema owner org trusted).
+   */
   allowedToIssue: boolean
   reasons: string[]
   orgStatus?: KanonStatus
   canIssue?: boolean
   didStatus?: KanonStatus
   credDefStatus?: KanonStatus
+  vdrActive?: boolean
+  schemaStatus?: KanonStatus
+  schemaOwnerOrgStatus?: KanonStatus
   checkedAt: string
 }
 
@@ -67,9 +73,14 @@ export async function readIssuerStanding(
       standing.orgStatus = auth.issuerOrg
       standing.didStatus = auth.did
       standing.credDefStatus = auth.credDef
+      standing.vdrActive = auth.vdrActive
+      standing.schemaStatus = auth.schema
+      standing.schemaOwnerOrgStatus = auth.schemaOwnerOrg
+      if (!auth.vdrActive) reasons.push(`VDR ${parsed.vdr} is not active`)
       if (auth.issuerOrg !== 'APPROVED') reasons.push(`issuer org is ${auth.issuerOrg}`)
       if (auth.did !== 'APPROVED') reasons.push(`issuer DID is ${auth.did}`)
       if (auth.credDef !== 'APPROVED') reasons.push(`cred def is ${auth.credDef}`)
+      if (!auth.authorized) reasons.push(`cred def is not authorized for VER-001 (schema ${auth.schema}, schemaOwnerOrg ${auth.schemaOwnerOrg})`)
     }
     if (isKanonReadError(caps)) {
       reasons.push(`issuer org capabilities could not be read (${caps.error}): ${caps.message}`)

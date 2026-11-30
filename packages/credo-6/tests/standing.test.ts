@@ -173,6 +173,9 @@ describe('readIssuerStanding', () => {
       canIssue: true,
       didStatus: 'APPROVED',
       credDefStatus: 'APPROVED',
+      vdrActive: true,
+      schemaStatus: 'APPROVED',
+      schemaOwnerOrgStatus: 'APPROVED',
     })
     expect(client.getOrgCapabilities).toHaveBeenCalledWith(DID)
   })
@@ -183,10 +186,18 @@ describe('readIssuerStanding', () => {
     [{ did: 'SUSPENDED' }, {}, 'issuer DID is SUSPENDED'],
     [{ did: 'ARCHIVED' }, {}, 'issuer DID is ARCHIVED'],
     [{ credDef: 'REVOKED' }, {}, 'cred def is REVOKED'],
+    [{ vdrActive: false }, {}, 'VDR wyedu is not active'],
+    [{ schema: 'REVOKED', authorized: false }, {}, 'cred def is not authorized for VER-001 (schema REVOKED, schemaOwnerOrg APPROVED)'],
+    [{ schemaOwnerOrg: 'REVOKED', authorized: false }, {}, 'cred def is not authorized for VER-001 (schema APPROVED, schemaOwnerOrg REVOKED)'],
   ] as const)('is not allowed when %j %j', async (auth, orgCaps, reason) => {
     const standing = await readIssuerStanding(async () => chain(auth, orgCaps) as KanonV2Client, CRED_DEF_ID)
     expect(standing.allowedToIssue).toBe(false)
     expect(standing.reasons).toEqual([reason])
+  })
+
+  it('allows a SUSPENDED schema that VER-001 still authorizes', async () => {
+    const standing = await readIssuerStanding(async () => chain({ schema: 'SUSPENDED', authorized: true }) as KanonV2Client, CRED_DEF_ID)
+    expect(standing).toMatchObject({ allowedToIssue: true, reasons: [], schemaStatus: 'SUSPENDED' })
   })
 
   it('lists every reason, even when the authorization VER-001 uses still says authorized', async () => {
