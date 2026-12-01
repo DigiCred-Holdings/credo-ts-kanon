@@ -27,6 +27,7 @@ function message(e: unknown): string {
 interface Ver001Outcome {
   ok: boolean
   head?: BlockHead
+  authorizeAt?: (head: BlockHead) => Promise<string[]>
 }
 
 /** `credentialSchema` of each W3C credential, which the holder controls like `identifiers[i].schema_id`. */
@@ -62,7 +63,7 @@ export class KanonWrappedAnonCredsVerifierService implements AnonCredsVerifierSe
     const ver001 = await this.checkAuthorization(agentContext, pairs)
     if (!ver001.ok) return false
     if (!options.proof.identifiers.some((i) => i.cred_def_id.startsWith(KANON_PREFIX))) return true
-    return this.checkNonRevocation(agentContext, options, ver001.head)
+    return this.checkNonRevocation(agentContext, options, ver001.head, ver001.authorizeAt)
   }
 
   public async verifyW3cPresentation(agentContext: AgentContext, options: VerifyW3cPresentationOptions): Promise<boolean> {
@@ -94,28 +95,36 @@ export class KanonWrappedAnonCredsVerifierService implements AnonCredsVerifierSe
     const failures: string[] = []
     const client = await this.connect(failures, '')
     const head = client === undefined ? undefined : await this.freshHead(client, failures)
-    if (client !== undefined && head !== undefined) {
-      const results = await Promise.all(
-        kanonIds.map(async (id) => {
-          const parsed = parseObjectId(id)
-          if (parsed === null || parsed.type !== 'CLAIM_DEF') return `${id}: not a did:kanon CLAIM_DEF id`
-          try {
-            const auth = await client.getCredDefAuthorization(id, head)
-            if (isKanonReadError(auth)) return `${id}: ${auth.error}: ${auth.message}`
-            if (!auth.vdrActive) return `${id}: VDR ${parsed.vdr} is not active`
-            if (!auth.authorized || !TRUSTED_DID_STATUS.has(auth.did)) {
-              return `${id}: not authorized (credDef ${auth.credDef}, issuerOrg ${auth.issuerOrg}, did ${auth.did}, schema ${auth.schema}, grant ${auth.grant}, schemaOwnerOrg ${auth.schemaOwnerOrg})`
-            }
-            return undefined
-          } catch (error) {
-            return `${id}: ${message(error)}`
+    if (client === undefined || head === undefined) return { ok: this.outcome(agentContext, 'VER-001', failures), head }
+    const authorizeAt = (at: BlockHead): Promise<string[]> => this.authorizationFailures(client, kanonIds, kanonPairs, at)
+    failures.push(...(await authorizeAt(head)))
+    return { ok: this.outcome(agentContext, 'VER-001', failures), head, authorizeAt }
+  }
+
+  private async authorizationFailures(
+    client: KanonV2Client,
+    kanonIds: string[],
+    kanonPairs: PresentedCredentialIds[],
+    head: BlockHead
+  ): Promise<string[]> {
+    const results = await Promise.all(
+      kanonIds.map(async (id) => {
+        const parsed = parseObjectId(id)
+        if (parsed === null || parsed.type !== 'CLAIM_DEF') return `${id}: not a did:kanon CLAIM_DEF id`
+        try {
+          const auth = await client.getCredDefAuthorization(id, head)
+          if (isKanonReadError(auth)) return `${id}: ${auth.error}: ${auth.message}`
+          if (!auth.vdrActive) return `${id}: VDR ${parsed.vdr} is not active`
+          if (!auth.authorized || !TRUSTED_DID_STATUS.has(auth.did)) {
+            return `${id}: not authorized (credDef ${auth.credDef}, issuerOrg ${auth.issuerOrg}, did ${auth.did}, schema ${auth.schema}, grant ${auth.grant}, schemaOwnerOrg ${auth.schemaOwnerOrg})`
           }
-        })
-      )
-      for (const r of results) if (r !== undefined) failures.push(r)
-      failures.push(...(await schemaBindingFailures(client, kanonPairs, head)))
-    }
-    return { ok: this.outcome(agentContext, 'VER-001', failures), head }
+          return undefined
+        } catch (error) {
+          return `${id}: ${message(error)}`
+        }
+      })
+    )
+    return [...results.filter((r): r is string => r !== undefined), ...(await schemaBindingFailures(client, kanonPairs, head))]
   }
 
   // CLIENT-SPEC VER-001 rules 1 and 2: a lagging node can still show a governance REVOKED issuer as authorized.
@@ -133,7 +142,12 @@ export class KanonWrappedAnonCredsVerifierService implements AnonCredsVerifierSe
     return undefined
   }
 
-  private async checkNonRevocation(agentContext: AgentContext, options: VerifyProofOptions, head?: BlockHead): Promise<boolean> {
+  private async checkNonRevocation(
+    agentContext: AgentContext,
+    options: VerifyProofOptions,
+    head?: BlockHead,
+    authorizeAt?: (head: BlockHead) => Promise<string[]>
+  ): Promise<boolean> {
     const failures: string[] = []
     const client = await this.connect(failures, 'kanon_rev_rpc: ')
     if (client !== undefined) {
@@ -143,7 +157,7 @@ export class KanonWrappedAnonCredsVerifierService implements AnonCredsVerifierSe
           await kanonPoseidon(this.clientService.config),
           options.proofRequest as unknown as AnonCredsProofRequestLike,
           options.proof as unknown as AnonCredsPresentationLike,
-          { head }
+          { head, authorizeAt }
         )
         if (!result.ok) failures.push(`${result.reason}::${result.credDefId}: ${result.message}`)
       } catch (error) {

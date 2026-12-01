@@ -296,6 +296,33 @@ describe('KanonWrappedAnonCredsVerifierService (VER-002)', () => {
     expect((client.verifyNonRevocation as ReturnType<typeof vi.fn>).mock.calls[0][2]).toBe(head)
   })
 
+  function holderAhead(authAtNewer: unknown): Partial<KanonV2Client> {
+    const head = freshHead()
+    const newer = { ...head, number: head.number + 1 }
+    return {
+      ...chain('OK'),
+      getLatestBlock: vi.fn().mockResolvedValueOnce(head).mockResolvedValue(newer),
+      getCredDefAuthorization: vi.fn(async (_id: string, at: { number: number }) => (at.number === newer.number ? authAtNewer : ok)),
+      verifyNonRevocation: vi.fn(async (_id: string, _proof: unknown, at: { number: number }) => (at.number === newer.number ? 'OK' : 'ROOT_NOT_ACCEPTED')),
+    } as unknown as Partial<KanonV2Client>
+  }
+
+  it('accepts a holder one block ahead once VER-001 and VER-002 both pass at the newer head', async () => {
+    const client = holderAhead(ok)
+    const { agentContext, service } = fakeContext(client)
+    const verifier = new KanonWrappedAnonCredsVerifierService(inner(true), service)
+    expect(await verifier.verifyProof(agentContext, options(true, wire(['adult', 'name'])))).toBe(true)
+    expect(client.getCredDefAuthorization).toHaveBeenLastCalledWith(CRED_DEF_ID, expect.objectContaining({ number: 43 }))
+  })
+
+  it('rejects a holder one block ahead when the issuer is revoked at the newer head', async () => {
+    const client = holderAhead({ ...ok, authorized: false, issuerOrg: 'REVOKED' })
+    const { agentContext, service, logger } = fakeContext(client)
+    const verifier = new KanonWrappedAnonCredsVerifierService(inner(true), service)
+    expect(await verifier.verifyProof(agentContext, options(true, wire(['adult', 'name'])))).toBe(false)
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`VER-002 failed: ver001::${CRED_DEF_ID}: VER-001 failed at block 43: .*issuerOrg REVOKED`)))
+  })
+
   it('pins the W3C revocation refusal to the VER-001 head', async () => {
     const client = chain('OK')
     const { agentContext, service } = fakeContext(client)
