@@ -1,5 +1,5 @@
 import type { AnonCredsProofRequest } from '@credo-ts/anoncreds'
-import type { DidCommProofExchangeRecord } from '@credo-ts/didcomm'
+import type { DidCommInboundMessageContext, DidCommProofExchangeRecord } from '@credo-ts/didcomm'
 import type { KanonCircuitInput, KanonPoseidon, KanonProver, KanonV2Client, RevocationChunk } from '@ajna-inc/kanon-sdk/v2'
 
 import {
@@ -21,10 +21,17 @@ import {
 } from '@ajna-inc/kanon-sdk/v2'
 import { AnonCredsDidCommProofFormatService, AnonCredsHolderServiceSymbol, AnonCredsLinkSecretRepository } from '@credo-ts/anoncreds'
 import { GenericRecordsApi, JsonEncoder } from '@credo-ts/core'
-import { DidCommAttachment, DidCommAttachmentData } from '@credo-ts/didcomm'
+import {
+  DidCommAttachment,
+  DidCommAttachmentData,
+  DidCommProblemReportMessage,
+  DidCommProofState,
+  DidCommProofsModuleConfig,
+} from '@credo-ts/didcomm'
 import { sha256 } from 'ethers'
 
 import { KanonAnonCredsProofFormatService, KanonWrappedAnonCredsHolderService } from '../src/anoncreds'
+import { abandonRefusedProofExchange } from '../src/anoncreds/formats/KanonAnonCredsProofFormatService'
 import { KanonApi } from '../src/KanonApi'
 import { KanonModuleConfig, type KanonModuleConfigOptions } from '../src/KanonModuleConfig'
 import {
@@ -72,6 +79,16 @@ describe('prepareKanonProofRequest', () => {
 
 function attachment(data: unknown): DidCommAttachment {
   return new DidCommAttachment({ id: 'a', mimeType: 'application/json', data: new DidCommAttachmentData({ base64: JsonEncoder.toBase64(data) }) })
+}
+
+function expectRevokedProblemReport(e: unknown, ctx: ReturnType<typeof fakeContext>, reason: string): void {
+  expect(e).toBeInstanceOf(KanonRevocationError)
+  expect(e).toMatchObject({ code: 'credential_revoked', message: reason })
+  const report = (e as { problemReport?: DidCommProblemReportMessage }).problemReport
+  expect(report).toBeInstanceOf(DidCommProblemReportMessage)
+  expect(report?.type).toBe('https://didcomm.org/present-proof/2.0/problem-report')
+  expect(report?.description).toEqual({ code: 'abandoned', en: 'the credential for this proof request is revoked' })
+  expect(ctx.logger.warn).toHaveBeenCalledWith(expect.stringContaining(`refused, credential_revoked: ${reason}`))
 }
 
 describe('KanonAnonCredsProofFormatService', () => {
@@ -170,15 +187,72 @@ describe('KanonAnonCredsProofFormatService', () => {
     await expect(service.selectCredentialsForRequest(ctx.agentContext, { proofRecord, requestAttachment: attachment(request) })).rejects.toMatchObject({
       code: 'credential_revoked',
     })
-    await expect(
-      service.acceptRequest(ctx.agentContext, { proofRecord, requestAttachment: attachment(request), attachmentId: 'presentation' })
-    ).rejects.toMatchObject({ code: 'credential_revoked' })
+    expectRevokedProblemReport(
+      await service.acceptRequest(ctx.agentContext, { proofRecord, requestAttachment: attachment(request), attachmentId: 'presentation' }).catch((e: unknown) => e),
+      ctx,
+      'every credential that matches name is revoked'
+    )
     const anyway = await service.selectCredentialsForRequest(ctx.agentContext, {
       proofRecord,
       requestAttachment: attachment(request),
       proofFormats: { anoncreds: { filterByNonRevocationRequirements: false } },
     })
     expect(anyway.attributes.name).toMatchObject({ credentialId: 'revoked-new', revoked: true })
+  })
+
+  it('acceptRequest answers credential_revoked from proof creation the same way and passes other errors through', async () => {
+    const { ctx } = holderContext()
+    await storeState(ctx, 'cred-1', 'active')
+    const service = new KanonAnonCredsProofFormatService()
+    const accept = (): Promise<unknown> =>
+      service.acceptRequest(ctx.agentContext, { proofRecord, requestAttachment: attachment(request), attachmentId: 'presentation' })
+    const stock = vi.spyOn(AnonCredsDidCommProofFormatService.prototype, 'acceptRequest')
+    try {
+      const revoked = new KanonRevocationError('credential_revoked', 'credential cred-1 is revoked')
+      stock.mockRejectedValueOnce(revoked)
+      await expect(accept()).rejects.toBe(revoked)
+      expectRevokedProblemReport(revoked, ctx, 'credential cred-1 is revoked')
+      const activating = new KanonRevocationError('credential_activating', 'credential cred-1 is activating')
+      stock.mockRejectedValueOnce(activating)
+      await expect(accept()).rejects.toBe(activating)
+    } finally {
+      stock.mockRestore()
+    }
+  })
+
+  it('abandons the holder exchange only when the dispatcher sends the refusal, over a connection', async () => {
+    const { ctx } = holderContext([kanonCredential('revoked-old', 1000)])
+    await storeState(ctx, 'revoked-old', 'revoked')
+    const updateState = vi.fn(async (_c: unknown, r: DidCommProofExchangeRecord, state: DidCommProofState) => {
+      r.state = state
+    })
+    ctx.registered.set(DidCommProofsModuleConfig, { proofProtocols: [{ version: 'v2', updateState }] })
+    const service = new KanonAnonCredsProofFormatService()
+    const exchange = (): DidCommProofExchangeRecord => ({ id: 'p1', protocolVersion: 'v2', state: DidCommProofState.RequestReceived }) as DidCommProofExchangeRecord
+    const dispatch = (connection: unknown, record: DidCommProofExchangeRecord, handler?: () => Promise<void>): Promise<unknown> =>
+      abandonRefusedProofExchange(
+        { agentContext: ctx.agentContext, connection } as unknown as DidCommInboundMessageContext,
+        handler ??
+          (async (): Promise<void> => {
+            await service.acceptRequest(ctx.agentContext, { proofRecord: record, requestAttachment: attachment(request), attachmentId: 'presentation' })
+          })
+      ).catch((e: unknown) => e)
+
+    const sent = exchange()
+    expectRevokedProblemReport(await dispatch({ id: 'connection-1' }, sent), ctx, 'every credential that matches name is revoked')
+    expect(sent).toMatchObject({ state: DidCommProofState.Abandoned, errorMessage: 'credential_revoked: every credential that matches name is revoked' })
+
+    const connectionless = exchange()
+    expectRevokedProblemReport(await dispatch(undefined, connectionless), ctx, 'every credential that matches name is revoked')
+    expect(connectionless.state).toBe(DidCommProofState.RequestReceived)
+
+    const other = new Error('not a refusal')
+    expect(
+      await dispatch({ id: 'connection-1' }, exchange(), async () => {
+        throw other
+      })
+    ).toBe(other)
+    expect(updateState).toHaveBeenCalledTimes(1)
   })
 
   it('createRequest adds the kanon_nonrev referent', async () => {
@@ -571,6 +645,38 @@ describe('KanonRevocationSyncService', () => {
     await storeRecord(ctx, {})
     expect(await sync.refresh(ctx.agentContext, 'cred-1')).toMatchObject({ state: 'revoked', leafIndex: 1 })
     await expect(sync.proofMaterial(ctx.agentContext, 'cred-1')).rejects.toMatchObject({ code: 'credential_revoked' })
+  })
+
+  it('acceptRequest answers a leaf the sync right before the proof finds zeroed with the problem report', async () => {
+    const { ctx, sync } = setup({ leaves: [5n, 0n], logs: [{ index: 1, leaf: 777n }] })
+    await storeRecord(ctx, {})
+    const client = (await ctx.service.client()) as unknown as Record<string, unknown>
+    client.getRevocationOf = async () => ({ status: 'APPROVED', revRegId: 'r' })
+    const inner = { createProof: vi.fn() }
+    const holder = new KanonWrappedAnonCredsHolderService(inner as never, ctx.service, sync, { proverFor: vi.fn() } as never)
+    // Stock createProof first fetches schemas and cred defs from the registry, which this test does not serve.
+    const stockCreateProof = vi
+      .spyOn(AnonCredsDidCommProofFormatService.prototype as never as { createProof: (...a: unknown[]) => Promise<unknown> }, 'createProof')
+      .mockImplementation(async (agentContext: unknown, proofRequest: unknown, selectedCredentials: unknown) =>
+        holder.createProof(agentContext as never, { proofRequest, selectedCredentials, schemas: {}, credentialDefinitions: {}, revocationRegistries: {} } as never)
+      )
+    const request = { name: 'p', version: '1', nonce: '42', requested_attributes: { name: { name: 'name' }, kanon_nonrev: { name: 'kanon_nonrev' } }, requested_predicates: {} }
+    const selected = { attributes: { name: { credentialId: 'cred-1', revealed: true, credentialInfo: { credentialDefinitionId: CRED_DEF_ID } } }, predicates: {}, selfAttestedAttributes: {} }
+    try {
+      const e = await new KanonAnonCredsProofFormatService()
+        .acceptRequest(ctx.agentContext, {
+          proofRecord: {} as DidCommProofExchangeRecord,
+          requestAttachment: attachment(request),
+          attachmentId: 'presentation',
+          proofFormats: { anoncreds: selected as never },
+        })
+        .catch((x: unknown) => x)
+      expectRevokedProblemReport(e, ctx, 'credential cred-1 is revoked')
+      expect(stockCreateProof).toHaveBeenCalledTimes(1)
+      expect(inner.createProof).not.toHaveBeenCalled()
+    } finally {
+      stockCreateProof.mockRestore()
+    }
   })
 
   it('fails when the logged index holds another leaf', async () => {

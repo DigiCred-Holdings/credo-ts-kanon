@@ -7,4 +7,4 @@ export {
   KanonWrappedAnonCredsVerifierService,
   OriginalAnonCredsVerifierServiceSymbol,
 } from './services/KanonWrappedAnonCredsVerifierService'
-export { KanonAnonCredsProofFormatService } from './formats/KanonAnonCredsProofFormatService'
+export { KanonAnonCredsProofFormatService, registerRefusalMiddleware } from './formats/KanonAnonCredsProofFormatService'

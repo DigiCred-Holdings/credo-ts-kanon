@@ -553,7 +553,7 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
     }
   }
 
-  async function verifyCredo(verifier: Party, holder: Party, request: ReturnType<typeof diplomaRequest>): Promise<Outcome> {
+  async function verifyCredo(verifier: Party, holder: Party, request: ReturnType<typeof diplomaRequest>, timeoutMs = 90_000): Promise<Outcome> {
     const connectionId = await connectCredo(holder, verifier)
     const before = verifier.logger.warnings.length
     const rec = await verifier.agent.didcomm.proofs.requestProof({ connectionId, protocolVersion: 'v2', proofFormats: { anoncreds: request } })
@@ -562,7 +562,7 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
         const r = await verifier.agent.didcomm.proofs.getById(rec.id)
         if (r.isVerified !== undefined || r.state === DidCommProofState.Abandoned) return r
         return undefined
-      }, 90_000)
+      }, timeoutMs)
       const reason = verifier.logger.warnings.slice(before).filter((w) => w.includes('VER-')).join(' | ') || done.errorMessage || ''
       let nonRev: string | undefined
       try {
@@ -779,7 +779,11 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
       for (const [label, school, holder, values] of plan) {
         await issue(label, school, holder, values)
         const ms = await activate(label)
-        const s = await revocationState(issued[label].school, issued[label].credExId)
+        // ACA-Py settles its record one receipt poll after the leaf lands, so it can trail the holder.
+        const s = await until(`${label} active on the issuer`, async () => {
+          const r = await revocationState(issued[label].school, issued[label].credExId)
+          return r.state === 'active' ? r : undefined
+        }, 10_000, 200)
         note(`${label}: holder active at index ${issued[label].index} after ${ms} ms, issuer record ${s.state} index ${s.index}`)
         check(s.state === 'active' && s.index === issued[label].index, 'issuer and holder agree on the leaf index')
       }
@@ -882,10 +886,14 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
       const [s] = await alice.agent.modules.kanon.syncRevocation(issued['A-alice'].credentialId)
       note(`alice syncs the real head: state=${s?.state}`)
       check(s?.state === 'revoked', 'holder shows revoked')
-      const honest = await verifyCredo(credoVerifier, alice, req)
-      note(`honest revoked wallet asked again: verified=${String(honest.verified)} ${honest.reason.slice(0, 200)}`)
-      note(`alice errors: ${alice.logger.errors.slice(-3).map((x) => x.slice(0, 300)).join(' || ')}`)
-      check(honest.verified !== true, 'a revoked honest wallet does not pass')
+      const t = performance.now()
+      const honest = await verifyCredo(credoVerifier, alice, req, 10_000)
+      note(`honest revoked wallet asked again: verified=${String(honest.verified)} after ${Math.round(performance.now() - t)} ms ${honest.reason.slice(0, 200)}`)
+      note(`alice warnings: ${alice.logger.warnings.slice(-3).map((x) => x.slice(0, 300)).join(' || ')}`)
+      check(honest.verified === false && /abandoned: .*revoked/.test(honest.reason), 'a revoked honest wallet refuses with a problem report within 10 s')
+      const refused = (await alice.agent.didcomm.proofs.findAllByQuery({ state: DidCommProofState.Abandoned })).filter((r) => r.errorMessage?.startsWith('credential_revoked: '))
+      check(refused.length === 1, 'the revoked wallet abandons its own exchange with the reason')
+      expectOutcome(note, 'revoked Alice on ACA-Py', await verifyAcapy('verifier', alice, req), false, /abandoned: .*revoked/)
     })
 
     await scenario('S15', "(c) Thread 10 attack: revoked Alice pairs her CL proof with Bob's SNARK, and cannot prove with Bob's leaf", async (note) => {

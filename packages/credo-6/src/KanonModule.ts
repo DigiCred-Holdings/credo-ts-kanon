@@ -9,6 +9,7 @@ import {
   KanonWrappedAnonCredsVerifierService,
   OriginalAnonCredsHolderServiceSymbol,
   OriginalAnonCredsVerifierServiceSymbol,
+  registerRefusalMiddleware,
 } from './anoncreds'
 import { KanonModuleConfig, type KanonModuleConfigOptions } from './KanonModuleConfig'
 import { KanonClientService } from './ledger'
@@ -63,8 +64,13 @@ export class KanonModule implements Module {
       )
     }
 
-    sync.start(agentContext)
+    registerRefusalMiddleware(dm)
     dm.resolve(KanonIssuerStandingService).start(agentContext)
+  }
+
+  // The sync starts here because Credo 0.6 runs every module's initialize before AskarModule opens the store.
+  public async onInitializeContext(agentContext: AgentContext): Promise<void> {
+    if (agentContext.isRootAgentContext) agentContext.dependencyManager.resolve(KanonRevocationSyncService).start(agentContext)
   }
 
   public async shutdown(agentContext: AgentContext): Promise<void> {

@@ -2,11 +2,12 @@ import type { AgentContext, DependencyManager } from '@credo-ts/core'
 
 import { KANON_PINNED_CIRCUITS } from '@ajna-inc/kanon-sdk/v2'
 import { AnonCredsHolderServiceSymbol, AnonCredsVerifierServiceSymbol } from '@credo-ts/anoncreds'
-import { EventEmitter } from '@credo-ts/core'
+import { EventEmitter, MessageHandlerRegistry } from '@credo-ts/core'
 
 import { KanonApi } from '../src/KanonApi'
 import { KanonModule } from '../src/KanonModule'
 import { SnarkjsKanonProver } from '../src'
+import { abandonRefusedProofExchange } from '../src/anoncreds/formats/KanonAnonCredsProofFormatService'
 import { DEFAULT_REVOCATION_SYNC_INTERVAL_MS, KanonModuleConfig, type KanonModuleConfigOptions } from '../src/KanonModuleConfig'
 import { KanonClientService } from '../src/ledger'
 import { KanonRevocationSyncService } from '../src/revocation/KanonRevocationSyncService'
@@ -186,5 +187,28 @@ describe('KanonModule', () => {
     const startWarnings = logger.warn.mock.calls.filter(([m]) => String(m).includes("authorizationCheck is 'warn'"))
     expect(startWarnings).toHaveLength(warnings)
     if (warnings > 0) expect(startWarnings[0][0]).toMatch(/VER-001 \(authorization\) and VER-002 \(revocation\)/)
+  })
+
+  it('registers the middleware that abandons a refused proof exchange once', async () => {
+    const module = new KanonModule({ ...BASE_OPTIONS, revocation: { syncIntervalMs: 0 } })
+    const handlers = new MessageHandlerRegistry()
+    const registered = new Map<unknown, unknown>([
+      [AnonCredsVerifierServiceSymbol, { verifyProof: vi.fn() }],
+      [AnonCredsHolderServiceSymbol, {}],
+      [EventEmitter, { on: vi.fn(), off: vi.fn() }],
+      [MessageHandlerRegistry, handlers],
+    ])
+    const dependencyManager = {
+      registerInstance: (token: unknown, value: unknown): void => void registered.set(token, value),
+      isRegistered: (token: unknown): boolean => registered.has(token),
+      resolve: (token: unknown): unknown => registered.get(token),
+    }
+    const logger = { warn: vi.fn(), debug: vi.fn(), error: vi.fn(), info: vi.fn() }
+    const agentContext = { config: { logger }, dependencyManager } as unknown as AgentContext
+    module.register(dependencyManager as unknown as DependencyManager)
+    await module.initialize(agentContext)
+    await module.initialize(agentContext)
+    ;(registered.get(KanonRevocationSyncService) as KanonRevocationSyncService).stop()
+    expect(handlers.messageHandlerMiddlewares).toEqual([abandonRefusedProofExchange])
   })
 })

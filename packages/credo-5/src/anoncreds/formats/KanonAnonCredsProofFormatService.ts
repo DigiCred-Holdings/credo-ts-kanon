@@ -7,7 +7,10 @@ import type {
 } from '@credo-ts/anoncreds'
 import type {
   AgentContext,
+  DependencyManager,
   FormatCreateRequestOptions,
+  InboundMessageContext,
+  ProofExchangeRecord,
   ProofFormatAcceptProposalOptions,
   ProofFormatAcceptRequestOptions,
   ProofFormatAutoRespondProposalOptions,
@@ -21,7 +24,17 @@ import type {
 
 import { KanonRevocationError, NONREV_REFERENT } from '@ajna-inc/kanon-sdk/v2'
 import { AnonCredsProofFormatService } from '@credo-ts/anoncreds'
-import { Attachment, AttachmentData, CredoError, JsonEncoder } from '@credo-ts/core'
+import {
+  Attachment,
+  AttachmentData,
+  CredoError,
+  JsonEncoder,
+  MessageHandlerRegistry,
+  PresentationProblemReportReason,
+  ProofState,
+  ProofsModuleConfig,
+  V2PresentationProblemReportMessage,
+} from '@credo-ts/core'
 
 import { PENDING_NONREV_VALUE, hasNonRevReferent, withNonRevReferent, withoutNonRevReferent } from '../../revocation/proofRequest'
 import { findRevocationRecord } from '../../revocation/records'
@@ -97,6 +110,34 @@ function firstUsable<T extends Match>(kind: 'attributes' | 'predicates', referen
   if (usable.length > 0) return usable[0]
   if (matches.length > 0) throw new KanonRevocationError('credential_revoked', `every credential that matches ${referent} is revoked`)
   throw new CredoError(`Unable to automatically select requested ${kind}.`)
+}
+
+const refusals = new WeakMap<object, { proofRecord: ProofExchangeRecord; reason: string }>()
+
+/** An app that calls `acceptRequest` itself sends nothing, so only the dispatcher path, which sends the report, abandons. */
+export async function abandonRefusedProofExchange(inbound: InboundMessageContext, next: () => Promise<void>): Promise<void> {
+  try {
+    await next()
+  } catch (e) {
+    const refusal = refusals.get(e as object)
+    if (refusal !== undefined && inbound.connection !== undefined) await abandon(inbound.agentContext, refusal.proofRecord, refusal.reason)
+    throw e
+  }
+}
+
+async function abandon(agentContext: AgentContext, proofRecord: ProofExchangeRecord, reason: string): Promise<void> {
+  const protocol = agentContext.dependencyManager.resolve(ProofsModuleConfig).proofProtocols.find((p) => p.version === proofRecord.protocolVersion)
+  if (protocol === undefined) return
+  proofRecord.errorMessage = reason
+  await protocol.updateState(agentContext, proofRecord, ProofState.Abandoned).catch((e: unknown) => {
+    agentContext.config.logger.warn(`kanon: could not abandon proof exchange ${proofRecord.id}: ${e instanceof Error ? e.message : String(e)}`)
+  })
+}
+
+export function registerRefusalMiddleware(dependencyManager: DependencyManager): void {
+  if (!dependencyManager.isRegistered(MessageHandlerRegistry)) return
+  const registry = dependencyManager.resolve(MessageHandlerRegistry)
+  if (!registry.messageHandlerMiddlewares.includes(abandonRefusedProofExchange)) registry.registerMessageHandlerMiddleware(abandonRefusedProofExchange)
 }
 
 /**
@@ -189,14 +230,26 @@ export class KanonAnonCredsProofFormatService extends AnonCredsProofFormatServic
     agentContext: AgentContext,
     options: ProofFormatAcceptRequestOptions<Format>
   ): Promise<ProofFormatCreateReturn> {
-    const request = options.requestAttachment.getDataAsJson<AnonCredsProofRequest>()
-    const selected =
-      options.proofFormats?.anoncreds ??
-      (await this.selectCredentialsForRequest(agentContext, {
-        proofRecord: options.proofRecord,
-        requestAttachment: options.requestAttachment,
-        proofFormats: { anoncreds: { filterByNonRevocationRequirements: true } },
-      }))
-    return super.acceptRequest(agentContext, { ...options, proofFormats: { anoncreds: withPendingNonRev(request, selected) } })
+    try {
+      const request = options.requestAttachment.getDataAsJson<AnonCredsProofRequest>()
+      const selected =
+        options.proofFormats?.anoncreds ??
+        (await this.selectCredentialsForRequest(agentContext, {
+          proofRecord: options.proofRecord,
+          requestAttachment: options.requestAttachment,
+          proofFormats: { anoncreds: { filterByNonRevocationRequirements: true } },
+        }))
+      return await super.acceptRequest(agentContext, { ...options, proofFormats: { anoncreds: withPendingNonRev(request, selected) } })
+    } catch (e) {
+      if (!(e instanceof KanonRevocationError) || e.code !== 'credential_revoked') throw e
+      const reason = `${e.code}: ${e.message}`
+      agentContext.config.logger.warn(`kanon: proof exchange ${options.proofRecord.id} refused, ${reason}`)
+      // Credo's dispatcher sends error.problemReport on the connection. Fixed text, the holder error can name a wallet record id.
+      const problemReport = new V2PresentationProblemReportMessage({
+        description: { en: 'the credential for this proof request is revoked', code: PresentationProblemReportReason.Abandoned },
+      })
+      refusals.set(e, { proofRecord: options.proofRecord, reason })
+      throw Object.assign(e, { problemReport })
+    }
   }
 }

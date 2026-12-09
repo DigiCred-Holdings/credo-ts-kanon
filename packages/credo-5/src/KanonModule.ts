@@ -9,6 +9,7 @@ import {
   KanonWrappedAnonCredsVerifierService,
   OriginalAnonCredsHolderServiceSymbol,
   OriginalAnonCredsVerifierServiceSymbol,
+  registerRefusalMiddleware,
 } from './anoncreds'
 import { KanonModuleConfig, type KanonModuleConfigOptions } from './KanonModuleConfig'
 import { KanonClientService } from './ledger'
@@ -63,6 +64,7 @@ export class KanonModule implements Module {
       )
     }
 
+    registerRefusalMiddleware(dm)
     sync.start(agentContext)
     dm.resolve(KanonIssuerStandingService).start(agentContext)
   }
