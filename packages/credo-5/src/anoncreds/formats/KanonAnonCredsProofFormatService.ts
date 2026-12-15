@@ -1,4 +1,4 @@
-import type { KanonCredentialRevocationState } from '../../revocation/records'
+import type { KanonRevocationRecordContent } from '../../revocation/records'
 import type {
   AnonCredsCredentialsForProofRequest,
   AnonCredsProofFormat,
@@ -19,16 +19,25 @@ import type {
   ProofFormatCreateReturn,
   ProofFormatGetCredentialsForRequestOptions,
   ProofFormatGetCredentialsForRequestReturn,
+  ProofFormatProcessOptions,
   ProofFormatProcessPresentationOptions,
   ProofFormatSelectCredentialsForRequestOptions,
   ProofFormatSelectCredentialsForRequestReturn,
 } from '@credo-ts/core'
 
-import { KanonRevocationError, NONREV_REFERENT } from '@ajna-inc/kanon-sdk/v2'
+import {
+  KanonRevocationError,
+  NONREV_REFERENT,
+  NOW,
+  nonRevocationAsOf,
+  pastDateCredDefs,
+  prepareNonRevocationRequest,
+} from '@ajna-inc/kanon-sdk/v2'
 import { AnonCredsProofFormatService } from '@credo-ts/anoncreds'
 import {
   Attachment,
   AttachmentData,
+  AutoAcceptProof,
   CredoError,
   JsonEncoder,
   MessageHandlerRegistry,
@@ -39,14 +48,7 @@ import {
 } from '@credo-ts/core'
 
 import { KanonModuleConfig } from '../../KanonModuleConfig'
-import {
-  PENDING_NONREV_VALUE,
-  hasNonRevReferent,
-  pastDateCredDefs,
-  refusePastDate,
-  withNonRevReferent,
-  withoutNonRevReferent,
-} from '../../revocation/proofRequest'
+import { PENDING_NONREV_VALUE, receivedAsOf, withoutNonRevReferent } from '../../revocation/proofRequest'
 import { findRevocationRecord } from '../../revocation/records'
 
 type Format = AnonCredsProofFormat
@@ -60,12 +62,19 @@ function rebuiltAttachment(attachment: Attachment, request: AnonCredsProofReques
 }
 
 function strippedAttachment(attachment: Attachment): Attachment {
-  const request = attachment.getDataAsJson<AnonCredsProofRequest>()
-  return rebuiltAttachment(attachment, { ...request, requested_attributes: withoutNonRevReferent(request.requested_attributes ?? {}) })
+  return rebuiltAttachment(attachment, withoutNonRevReferent(attachment.getDataAsJson<AnonCredsProofRequest>()))
+}
+
+function unixSeconds(date: Date): number {
+  return Math.floor(date.getTime() / 1000)
+}
+
+function isDated(asOf: bigint | undefined): asOf is bigint {
+  return asOf !== undefined && asOf !== NOW
 }
 
 function withPendingNonRev(request: AnonCredsProofRequest, selected: AnonCredsSelectedCredentials): AnonCredsSelectedCredentials {
-  if (!hasNonRevReferent(request.requested_attributes ?? {})) return selected
+  if (nonRevocationAsOf(request) === undefined) return selected
   const { [NONREV_REFERENT]: _attribute, ...attributes } = selected.attributes
   return {
     ...selected,
@@ -79,50 +88,94 @@ interface Match {
   revoked?: boolean
 }
 
-const RANK: Record<KanonCredentialRevocationState, number> = { active: 0, activating: 1, requested: 1, failed: 1, revoked: 2 }
+type Standing = 'live' | 'unknown' | 'not_issued_yet' | 'credential_revoked'
+
+const RANK: Record<Standing, number> = { live: 0, unknown: 1, not_issued_yet: 2, credential_revoked: 2 }
+
+interface RankedMatch<T> {
+  match: T
+  standing: Standing
+}
+
+type RankedMatches<T> = Record<string, RankedMatch<T>[]>
+
+interface RankedCredentials {
+  attributes: RankedMatches<AnonCredsCredentialsForProofRequest['attributes'][string][number]>
+  predicates: RankedMatches<AnonCredsCredentialsForProofRequest['predicates'][string][number]>
+}
+
+function standingAt({ issuedAt, revokedAt }: KanonRevocationRecordContent, asOf: bigint): Standing {
+  if (issuedAt === undefined) return 'unknown'
+  if (asOf < BigInt(issuedAt)) return 'not_issued_yet'
+  return revokedAt !== undefined && asOf >= BigInt(revokedAt) ? 'credential_revoked' : 'live'
+}
 
 /**
- * Sets `revoked` on KNR-2 credentials from their stored state, which stock Credo leaves undefined, and moves live
- * ones first. The stock order (newest first) stays within each rank. No chain read: `createProof` syncs anyway.
+ * Sets `revoked` on KNR-2 credentials from their stored state, which stock Credo leaves undefined, and moves the ones
+ * that were live at `asOf` first. The stock order (newest first) stays within each rank. No chain read: `createProof`
+ * syncs anyway.
  */
-async function withKanonRevocationState(
-  agentContext: AgentContext,
-  found: AnonCredsCredentialsForProofRequest,
-  filterRevoked: boolean
-): Promise<AnonCredsCredentialsForProofRequest> {
-  const states = new Map<string, Promise<KanonCredentialRevocationState | undefined>>()
-  const stateOf = (credentialId: string): Promise<KanonCredentialRevocationState | undefined> => {
-    let state = states.get(credentialId)
-    if (state === undefined) {
-      state = findRevocationRecord(agentContext, { credentialId }).then((r) => r?.content.state)
-      states.set(credentialId, state)
+async function rankByStanding(agentContext: AgentContext, found: AnonCredsCredentialsForProofRequest, asOf: bigint): Promise<RankedCredentials> {
+  const contents = new Map<string, Promise<KanonRevocationRecordContent | undefined>>()
+  const contentOf = (credentialId: string): Promise<KanonRevocationRecordContent | undefined> => {
+    let content = contents.get(credentialId)
+    if (content === undefined) {
+      content = findRevocationRecord(agentContext, { credentialId }).then((r) => r?.content)
+      contents.set(credentialId, content)
     }
-    return state
+    return content
   }
-  const order = async <T extends Match>(matches: T[]): Promise<T[]> => {
+  const order = async <T extends Match>(matches: T[]): Promise<RankedMatch<T>[]> => {
     const ranked = await Promise.all(
-      matches.map(async (m) => {
-        const state = await stateOf(m.credentialId)
-        const match = state === undefined ? m : { ...m, revoked: state === 'revoked' }
-        return { match, rank: match.revoked === true ? RANK.revoked : state === undefined ? RANK.active : RANK[state] }
+      matches.map(async (match): Promise<RankedMatch<T>> => {
+        const content = await contentOf(match.credentialId)
+        if (content === undefined) return { match, standing: match.revoked === true ? 'credential_revoked' : 'live' }
+        return { match: { ...match, revoked: content.state === 'revoked' }, standing: standingAt(content, asOf) }
       })
     )
-    const sorted = ranked.sort((a, b) => a.rank - b.rank).map((r) => r.match)
-    return filterRevoked ? sorted.filter((m) => m.revoked !== true) : sorted
+    return ranked.sort((a, b) => RANK[a.standing] - RANK[b.standing])
   }
-  const each = async <T extends Match>(byReferent: Record<string, T[]>): Promise<Record<string, T[]>> =>
+  const each = async <T extends Match>(byReferent: Record<string, T[]>): Promise<RankedMatches<T>> =>
     Object.fromEntries(await Promise.all(Object.entries(byReferent).map(async ([referent, matches]) => [referent, await order(matches)] as const)))
   return { attributes: await each(found.attributes), predicates: await each(found.predicates) }
 }
 
-function firstUsable<T extends Match>(kind: 'attributes' | 'predicates', referent: string, matches: T[], filterRevoked: boolean): T {
-  const usable = filterRevoked ? matches.filter((m) => m.revoked !== true) : matches
-  if (usable.length > 0) return usable[0]
-  if (matches.length > 0) throw new KanonRevocationError('credential_revoked', `every credential that matches ${referent} is revoked`)
-  throw new CredoError(`Unable to automatically select requested ${kind}.`)
+function isUsable({ standing }: RankedMatch<unknown>): boolean {
+  return RANK[standing] < RANK.credential_revoked
+}
+
+function matchesOf<T>(byReferent: RankedMatches<T>, filterRevoked: boolean): Record<string, T[]> {
+  return Object.fromEntries(
+    Object.entries(byReferent).map(([referent, ranked]) => [referent, (filterRevoked ? ranked.filter(isUsable) : ranked).map((r) => r.match)])
+  )
+}
+
+function firstUsable<T>(kind: 'attributes' | 'predicates', referent: string, ranked: RankedMatch<T>[], asOf: bigint, filterRevoked: boolean): T {
+  const first = filterRevoked ? ranked.find(isUsable) : ranked[0]
+  if (first !== undefined) return first.match
+  if (ranked.length === 0) throw new CredoError(`Unable to automatically select requested ${kind}.`)
+  if (asOf === NOW) throw new KanonRevocationError('credential_revoked', `every credential that matches ${referent} is revoked`)
+  const code = ranked.some((r) => r.standing === 'credential_revoked') ? 'credential_revoked' : 'not_issued_yet'
+  throw new KanonRevocationError(code, `every credential that matches ${referent} was revoked or not issued yet at ${asOf}`)
 }
 
 const refusals = new WeakMap<object, { proofRecord: ProofExchangeRecord; reason: string }>()
+
+// Fixed texts, because the holder error can name a wallet record id or a date.
+function refusalText(code: string, dated: boolean): string | undefined {
+  if (code === 'credential_revoked') return `the credential for this proof request ${dated ? 'was revoked at the requested time' : 'is revoked'}`
+  if (code === 'not_issued_yet') return 'the credential for this proof request was not issued yet at the requested time'
+  if (code === 'as_of_in_future') return 'the requested time is not in the past'
+  return undefined
+}
+
+/** Credo's dispatcher sends `error.problemReport` on the connection. */
+function withProblemReport(e: KanonRevocationError, text: string): KanonRevocationError {
+  const problemReport = new V2PresentationProblemReportMessage({
+    description: { en: text, code: PresentationProblemReportReason.Abandoned },
+  })
+  return Object.assign(e, { problemReport })
+}
 
 /** An app that calls `acceptRequest` itself sends nothing, so only the dispatcher path, which sends the report, abandons. */
 export async function abandonRefusedProofExchange(inbound: InboundMessageContext, next: () => Promise<void>): Promise<void> {
@@ -162,24 +215,37 @@ export class KanonAnonCredsProofFormatService extends AnonCredsProofFormatServic
   ): Promise<ProofFormatCreateReturn> {
     const anoncreds = options.proofFormats.anoncreds
     if (anoncreds === undefined) return super.createRequest(agentContext, options)
-    refusePastDate(anoncreds)
     return super.createRequest(agentContext, {
       ...options,
       proofFormats: {
         ...options.proofFormats,
-        anoncreds: { ...anoncreds, requested_attributes: withNonRevReferent(anoncreds.requested_attributes ?? {}) },
+        anoncreds: prepareNonRevocationRequest(anoncreds, { asOf: nonRevocationAsOf(anoncreds) }),
       },
     })
   }
 
-  /** Stock `acceptProposal` copies the proposal, which never has `kanon_nonrev`, so VER-002 would always fail. */
+  /** Stock `acceptProposal` copies the proposal. A holder never chooses the date, so the request always asks about now. */
   public override async acceptProposal(agentContext: AgentContext, options: ProofFormatAcceptProposalOptions<Format>): Promise<ProofFormatCreateReturn> {
     const created = await super.acceptProposal(agentContext, options)
-    const request = created.attachment.getDataAsJson<AnonCredsProofRequest>()
-    refusePastDate(request, options.proofRecord.createdAt)
-    return {
-      ...created,
-      attachment: rebuiltAttachment(created.attachment, { ...request, requested_attributes: withNonRevReferent(request.requested_attributes ?? {}) }),
+    const request = withoutNonRevReferent(created.attachment.getDataAsJson<AnonCredsProofRequest>())
+    const prepared = prepareNonRevocationRequest(request, { nowSeconds: () => unixSeconds(options.proofRecord.createdAt) })
+    return { ...created, attachment: rebuiltAttachment(created.attachment, prepared) }
+  }
+
+  /**
+   * Refuses a request no holder can answer. A dated request is never accepted automatically, whatever the agent setting,
+   * because the person has to see who asks about which moment.
+   */
+  public override async processRequest(agentContext: AgentContext, options: ProofFormatProcessOptions): Promise<void> {
+    await super.processRequest(agentContext, options)
+    try {
+      if (isDated(receivedAsOf(options.attachment.getDataAsJson<AnonCredsProofRequest>()))) {
+        options.proofRecord.autoAcceptProof = AutoAcceptProof.Never
+      }
+    } catch (e) {
+      if (!(e instanceof KanonRevocationError)) throw e
+      agentContext.config.logger.warn(`kanon: proof request refused, ${e.code}: ${e.message}`)
+      throw withProblemReport(e, 'the proof request asks for did:kanon non-revocation in a way that is not supported')
     }
   }
 
@@ -187,14 +253,16 @@ export class KanonAnonCredsProofFormatService extends AnonCredsProofFormatServic
   public override async processPresentation(agentContext: AgentContext, options: ProofFormatProcessPresentationOptions): Promise<boolean> {
     if (!(await super.processPresentation(agentContext, options))) return false
     const request = options.requestAttachment.getDataAsJson<AnonCredsProofRequest>()
-    const failed = pastDateCredDefs(request, options.attachment.getDataAsJson<AnonCredsProof>(), options.proofRecord.createdAt)
+    const failed = pastDateCredDefs(request, options.attachment.getDataAsJson<AnonCredsProof>(), unixSeconds(options.proofRecord.createdAt))
     if (failed.length === 0) return true
     agentContext.config.logger.warn(`kanon: VER-002 failed: ${failed.map((id) => `kanon_rev_past_date::${id}`).join('; ')}`)
     return agentContext.dependencyManager.resolve(KanonModuleConfig).authorizationCheck === 'warn'
   }
 
-  // A proposal never carries kanon_nonrev and the request always does, so both compare without it.
+  // A proposal never carries kanon_nonrev and the request always does, so both compare without it. That hides
+  // the date, so a dated request never answers or matches automatically.
   public override async shouldAutoRespondToProposal(agentContext: AgentContext, options: ProofFormatAutoRespondProposalOptions): Promise<boolean> {
+    if (isDated(nonRevocationAsOf(options.requestAttachment.getDataAsJson<AnonCredsProofRequest>()))) return false
     return super.shouldAutoRespondToProposal(agentContext, {
       ...options,
       proposalAttachment: strippedAttachment(options.proposalAttachment),
@@ -203,6 +271,7 @@ export class KanonAnonCredsProofFormatService extends AnonCredsProofFormatServic
   }
 
   public override async shouldAutoRespondToRequest(agentContext: AgentContext, options: ProofFormatAutoRespondRequestOptions): Promise<boolean> {
+    if (isDated(nonRevocationAsOf(options.requestAttachment.getDataAsJson<AnonCredsProofRequest>()))) return false
     return super.shouldAutoRespondToRequest(agentContext, {
       ...options,
       proposalAttachment: strippedAttachment(options.proposalAttachment),
@@ -211,20 +280,16 @@ export class KanonAnonCredsProofFormatService extends AnonCredsProofFormatServic
   }
 
   /**
-   * Stock matching plus KNR-2 state: live credentials come first, revoked ones are flagged and dropped unless
-   * `filterByNonRevocationRequirements` is false.
+   * Stock matching plus KNR-2 state: credentials live at the requested moment come first, revoked ones are flagged, and
+   * those not live at that moment are dropped unless `filterByNonRevocationRequirements` is false.
    */
   public override async getCredentialsForRequest(
     agentContext: AgentContext,
     options: ProofFormatGetCredentialsForRequestOptions<Format>
   ): Promise<ProofFormatGetCredentialsForRequestReturn<Format>> {
     const filterRevoked = options.proofFormats?.anoncreds?.filterByNonRevocationRequirements ?? true
-    const found = await super.getCredentialsForRequest(agentContext, {
-      ...options,
-      requestAttachment: strippedAttachment(options.requestAttachment),
-      proofFormats: { anoncreds: { filterByNonRevocationRequirements: false } },
-    })
-    return withKanonRevocationState(agentContext, found, filterRevoked)
+    const { ranked } = await this.rankedCredentials(agentContext, options)
+    return { attributes: matchesOf(ranked.attributes, filterRevoked), predicates: matchesOf(ranked.predicates, filterRevoked) }
   }
 
   /** Stock selection reads its own matches, so it never sees KNR-2 state. This picks from the Kanon-aware list instead. */
@@ -233,17 +298,13 @@ export class KanonAnonCredsProofFormatService extends AnonCredsProofFormatServic
     options: ProofFormatSelectCredentialsForRequestOptions<Format>
   ): Promise<ProofFormatSelectCredentialsForRequestReturn<Format>> {
     const filterRevoked = options.proofFormats?.anoncreds?.filterByNonRevocationRequirements ?? true
-    const found = await this.getCredentialsForRequest(agentContext, {
-      proofRecord: options.proofRecord,
-      requestAttachment: options.requestAttachment,
-      proofFormats: { anoncreds: { filterByNonRevocationRequirements: false } },
-    })
+    const { ranked, asOf } = await this.rankedCredentials(agentContext, options)
     const selected: AnonCredsSelectedCredentials = { attributes: {}, predicates: {}, selfAttestedAttributes: {} }
-    for (const [referent, matches] of Object.entries(found.attributes)) {
-      selected.attributes[referent] = firstUsable('attributes', referent, matches, filterRevoked)
+    for (const [referent, matches] of Object.entries(ranked.attributes)) {
+      selected.attributes[referent] = firstUsable('attributes', referent, matches, asOf, filterRevoked)
     }
-    for (const [referent, matches] of Object.entries(found.predicates)) {
-      selected.predicates[referent] = firstUsable('predicates', referent, matches, filterRevoked)
+    for (const [referent, matches] of Object.entries(ranked.predicates)) {
+      selected.predicates[referent] = firstUsable('predicates', referent, matches, asOf, filterRevoked)
     }
     return withPendingNonRev(options.requestAttachment.getDataAsJson<AnonCredsProofRequest>(), selected)
   }
@@ -252,8 +313,9 @@ export class KanonAnonCredsProofFormatService extends AnonCredsProofFormatServic
     agentContext: AgentContext,
     options: ProofFormatAcceptRequestOptions<Format>
   ): Promise<ProofFormatCreateReturn> {
+    const request = options.requestAttachment.getDataAsJson<AnonCredsProofRequest>()
+    const dated = isDated(nonRevocationAsOf(request))
     try {
-      const request = options.requestAttachment.getDataAsJson<AnonCredsProofRequest>()
       const selected =
         options.proofFormats?.anoncreds ??
         (await this.selectCredentialsForRequest(agentContext, {
@@ -263,15 +325,26 @@ export class KanonAnonCredsProofFormatService extends AnonCredsProofFormatServic
         }))
       return await super.acceptRequest(agentContext, { ...options, proofFormats: { anoncreds: withPendingNonRev(request, selected) } })
     } catch (e) {
-      if (!(e instanceof KanonRevocationError) || e.code !== 'credential_revoked') throw e
-      const reason = `${e.code}: ${e.message}`
+      const text = e instanceof KanonRevocationError ? refusalText(e.code, dated) : undefined
+      if (text === undefined) throw e
+      const error = e as KanonRevocationError
+      const reason = `${error.code}: ${error.message}`
       agentContext.config.logger.warn(`kanon: proof exchange ${options.proofRecord.id} refused, ${reason}`)
-      // Credo's dispatcher sends error.problemReport on the connection. Fixed text, the holder error can name a wallet record id.
-      const problemReport = new V2PresentationProblemReportMessage({
-        description: { en: 'the credential for this proof request is revoked', code: PresentationProblemReportReason.Abandoned },
-      })
-      refusals.set(e, { proofRecord: options.proofRecord, reason })
-      throw Object.assign(e, { problemReport })
+      refusals.set(error, { proofRecord: options.proofRecord, reason })
+      throw withProblemReport(error, text)
     }
+  }
+
+  private async rankedCredentials(
+    agentContext: AgentContext,
+    options: { proofRecord: ProofExchangeRecord; requestAttachment: Attachment }
+  ): Promise<{ ranked: RankedCredentials; asOf: bigint }> {
+    const asOf = nonRevocationAsOf(options.requestAttachment.getDataAsJson<AnonCredsProofRequest>()) ?? NOW
+    const found = await super.getCredentialsForRequest(agentContext, {
+      proofRecord: options.proofRecord,
+      requestAttachment: strippedAttachment(options.requestAttachment),
+      proofFormats: { anoncreds: { filterByNonRevocationRequirements: false } },
+    })
+    return { ranked: await rankByStanding(agentContext, found, asOf), asOf }
   }
 }

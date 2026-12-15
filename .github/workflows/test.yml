@@ -28,12 +28,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: didkanon/sdk
-          ref: cbe04fa34d4518891c2bc1996a3bfaa7d994f011 # didkanon/sdk#2
+          ref: 33cf808c8ee7ffc39cd59adbb7c4c3ebe2fc6548 # didkanon/sdk#2
           path: sdk
       - uses: actions/checkout@v4
         with:
           repository: didkanon/contracts
-          ref: e2f295116e13643723a489fc55b6c0043990f2de # didkanon/contracts#2
+          ref: f2b7681ffbbaf68cbc67fef048f0dba6aa057953 # didkanon/contracts#2
           path: contracts
       - uses: pnpm/action-setup@v4
         with:

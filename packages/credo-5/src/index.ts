@@ -6,6 +6,7 @@ export {
   KanonWrappedAnonCredsVerifierService,
   OriginalAnonCredsHolderServiceSymbol,
   OriginalAnonCredsVerifierServiceSymbol,
+  type KanonSelectedCredentials,
 } from './anoncreds'
 
 export {
@@ -35,15 +36,18 @@ export {
 } from './KanonModuleConfig'
 
 export {
+  NOW,
   SnarkjsKanonProver,
   buildObjectId,
   buildOrgDid,
   isUuidV4,
   kanonPoseidonFrom,
   nodeFileLoader,
+  nonRevocationAsOf,
   parseDid as parseKanonDid,
   parseObjectId as parseKanonObjectId,
   pinnedCircuit,
+  prepareNonRevocationRequest as prepareKanonProofRequest,
   type KanonPinnedCircuit,
   type KanonPoseidon,
   type KanonProver,

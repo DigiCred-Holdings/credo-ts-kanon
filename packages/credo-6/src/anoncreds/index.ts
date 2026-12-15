@@ -2,6 +2,7 @@ export { KanonAnonCredsRegistry, KANON_REVOCATION_NOT_SUPPORTED } from './servic
 export {
   KanonWrappedAnonCredsHolderService,
   OriginalAnonCredsHolderServiceSymbol,
+  type KanonSelectedCredentials,
 } from './services/KanonWrappedAnonCredsHolderService'
 export {
   KanonWrappedAnonCredsVerifierService,

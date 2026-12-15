@@ -1,10 +1,11 @@
 import type { KanonCredentialRevocationStatus } from './revocation/KanonRevocationSyncService'
 import type { KanonIssuerStanding } from './standing'
+import type { NonRevocationRequestLike } from '@ajna-inc/kanon-sdk/v2'
 
+import { prepareNonRevocationRequest } from '@ajna-inc/kanon-sdk/v2'
 import { AgentContext, inject, injectable } from '@credo-ts/core'
 
 import { KanonRevocationSyncService } from './revocation/KanonRevocationSyncService'
-import { prepareKanonProofRequest } from './revocation/proofRequest'
 import { KanonIssuerStandingService } from './standing'
 
 export class KanonApi {
@@ -14,10 +15,9 @@ export class KanonApi {
     private readonly standing: KanonIssuerStandingService
   ) {}
 
-  public prepareProofRequest<T extends { requested_attributes?: Record<string, { name?: string; names?: string[]; restrictions?: unknown[] }> }>(
-    request: T
-  ): T {
-    return prepareKanonProofRequest(request)
+  /** Adds `kanon_nonrev`. `asOf` asks about a past moment in whole unix seconds, left out the request asks about now. */
+  public prepareProofRequest<T extends NonRevocationRequestLike>(request: T, options: { asOf?: bigint } = {}): T {
+    return prepareNonRevocationRequest(request, options)
   }
 
   /** `activating`, `active`, `revoked` or `failed` as last stored, or null for a credential with no KNR-2 record. */
@@ -26,11 +26,11 @@ export class KanonApi {
   }
 
   /**
-   * Reads the chain for one credential, or for every credential with a leaf, revoked ones included, when no id is
-   * given. A failed read keeps the stored state and sets `syncError`, whose code `staleHead` means the Kanon RPC is behind.
+   * Reads the chain for one credential, or for every credential with a leaf when no id is given. A failed read keeps
+   * the stored state and sets `syncError`, whose code `staleHead` means the Kanon RPC is behind.
    */
   public async syncRevocation(credentialId?: string): Promise<KanonCredentialRevocationStatus[]> {
-    if (credentialId === undefined) return this.sync.refreshAll(this.agentContext, { includeRevoked: true })
+    if (credentialId === undefined) return this.sync.refreshAll(this.agentContext)
     const status = await this.sync.refresh(this.agentContext, credentialId)
     return status === null ? [] : [status]
   }

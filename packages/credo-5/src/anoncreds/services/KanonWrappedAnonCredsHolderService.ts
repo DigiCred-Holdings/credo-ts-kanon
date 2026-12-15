@@ -42,7 +42,7 @@ import { CredentialRequest } from '@hyperledger/anoncreds-shared'
 import { KanonClientService } from '../../ledger'
 import { KanonProverProvider } from '../../revocation/KanonProverProvider'
 import { KanonRevocationSyncService } from '../../revocation/KanonRevocationSyncService'
-import { NO_REVOCABLE_CREDENTIALS, hasNonRevReferent } from '../../revocation/proofRequest'
+import { NO_REVOCABLE_CREDENTIALS, receivedAsOf } from '../../revocation/proofRequest'
 import { kanonPoseidon } from '../../revocation/poseidon'
 import {
   KANON_REVOCATION_CREDENTIAL_METADATA_KEY,
@@ -54,6 +54,14 @@ import {
 } from '../../revocation/records'
 
 export const OriginalAnonCredsHolderServiceSymbol = Symbol('OriginalAnonCredsHolderService')
+
+export interface KanonSelectedCredentials extends AnonCredsSelectedCredentials {
+  /**
+   * Ids of selected credentials the person chose to share although they are revoked now. The verifier is told they are
+   * revoked and its check fails. A request about a past date ignores it. Never fill it in without asking.
+   */
+  shareRevoked?: string[]
+}
 
 interface CredentialGroup {
   credentialId: string
@@ -203,8 +211,10 @@ export class KanonWrappedAnonCredsHolderService implements AnonCredsHolderServic
   }
 
   public async createProof(agentContext: AgentContext, options: CreateProofOptions): Promise<AnonCredsProof> {
-    const { proofRequest, selectedCredentials } = options
-    if (!hasNonRevReferent(proofRequest.requested_attributes)) return this.inner.createProof(agentContext, options)
+    const { proofRequest } = options
+    const { shareRevoked = [], ...selectedCredentials } = options.selectedCredentials as KanonSelectedCredentials
+    const asOf = receivedAsOf(proofRequest)
+    if (asOf === undefined) return this.inner.createProof(agentContext, options)
 
     const client = await this.clientService.client()
     const credentials: HolderCredentialProofInput[] = []
@@ -233,6 +243,10 @@ export class KanonWrappedAnonCredsHolderService implements AnonCredsHolderServic
         leafIndex: c.leafIndex as number,
         root: synced.root,
         path: synced.path,
+        issuedAt: synced.issuedAt,
+        revokedAt: synced.revokedAt,
+        blockTimestamp: synced.blockTimestamp,
+        allowRevoked: shareRevoked.includes(g.credentialId),
         referents: g.referents,
         revealed: g.revealed,
         predicates: g.predicates,
@@ -242,7 +256,7 @@ export class KanonWrappedAnonCredsHolderService implements AnonCredsHolderServic
     let value = NO_REVOCABLE_CREDENTIALS
     if (credentials.length > 0) {
       const prover: KanonProver = { prove: (input) => (proverByCredDef.get(input.credDefFelt.toString()) as KanonProver).prove(input) }
-      value = (await createNonRevocationPresentation(prover, await kanonPoseidon(this.clientService.config), { nonce: proofRequest.nonce, credentials })).encoded
+      value = (await createNonRevocationPresentation(prover, await kanonPoseidon(this.clientService.config), { nonce: proofRequest.nonce, asOf, credentials })).encoded
     }
     return this.inner.createProof(agentContext, {
       ...options,

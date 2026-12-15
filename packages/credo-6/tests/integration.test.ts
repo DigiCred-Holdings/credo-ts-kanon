@@ -21,6 +21,7 @@ import { fileURLToPath } from 'node:url'
 
 import {
   KanonRevocationIssuer,
+  NOW,
   SnarkjsKanonProver,
   buildObjectId,
   buildOrgDid,
@@ -76,6 +77,7 @@ import {
   KanonWrappedAnonCredsVerifierService,
   OriginalAnonCredsHolderServiceSymbol,
   type KanonModuleConfigOptions,
+  type KanonSelectedCredentials,
 } from '../src'
 import { findRevocationRecord } from '../src/revocation/records'
 
@@ -123,7 +125,7 @@ interface RpcCall {
   method: string
 }
 
-const proofRecord = {} as DidCommProofExchangeRecord
+const proofRecord = { createdAt: new Date() } as DidCommProofExchangeRecord
 
 function attachmentOf(data: unknown, id = 'att'): DidCommAttachment {
   return new DidCommAttachment({ id, mimeType: 'application/json', data: new DidCommAttachmentData({ base64: JsonEncoder.toBase64(data) }) })
@@ -331,7 +333,7 @@ describe.skipIf(DEPLOYMENT === undefined || !HAVE_ARTIFACTS)('kanon v2 and KNR-2
       const resolved = await verifier.modules.anoncreds.getCredentialDefinition(id)
       expect((resolved.credentialDefinition as AnonCredsCredentialDefinition).value.revocation).toBeUndefined()
       expect(resolved.credentialDefinitionMetadata).toMatchObject({
-        kanon: { revocation: { revRegId: revRegDefId, type: 'KANON_NONREV_V2', depth: 24, circuit: 1 }, authorization: { authorized: true } },
+        kanon: { revocation: { revRegId: revRegDefId, type: 'KANON_NONREV_V2', depth: 24, circuit: 2 }, authorization: { authorized: true } },
       })
       graceSeconds = (resolved.credentialDefinitionMetadata as { kanon: { revocation: { graceSeconds: number } } }).kanon.revocation.graceSeconds
       ids.push(id)
@@ -405,10 +407,10 @@ describe.skipIf(DEPLOYMENT === undefined || !HAVE_ARTIFACTS)('kanon v2 and KNR-2
       credDef3Id = r.credentialDefinitionState.credentialDefinitionId as string
       await issue('A3', holderA, credDef3Id, { name: 'Alice', degree: 'PhD', age: '25' })
     } finally {
-      await config([rev.encodeFunctionData('setActiveCircuit', [1])], 'credo-6 F9 restore')
+      await config([rev.encodeFunctionData('setActiveCircuit', [2])], 'credo-6 F9 restore')
     }
     const reader = await holderA.dependencyManager.resolve(KanonClientService).client()
-    expect((await reader.getRevocationRegistryState(credDef2Id)).circuit).toBe(1)
+    expect((await reader.getRevocationRegistryState(credDef2Id)).circuit).toBe(2)
     expect((await reader.getRevocationRegistryState(credDef3Id)).circuit).toBe(next)
 
     const req = await request(formats, {
@@ -445,7 +447,7 @@ describe.skipIf(DEPLOYMENT === undefined || !HAVE_ARTIFACTS)('kanon v2 and KNR-2
     expect(await verify(req, await present(holderA, req))).toBe(true)
   })
 
-  const diplomaRequest = (forCredDef: string): Parameters<KanonAnonCredsProofFormatService['createRequest']>[1]['proofFormats']['anoncreds'] => ({
+  const diplomaRequest = (forCredDef: string): NonNullable<Parameters<KanonAnonCredsProofFormatService['createRequest']>[1]['proofFormats']['anoncreds']> => ({
     name: 'diploma check',
     version: '1.0',
     requested_attributes: { name: { name: 'name', restrictions: [{ cred_def_id: forCredDef }] }, degree: { name: 'degree', restrictions: [{ cred_def_id: forCredDef }] } },
@@ -597,6 +599,7 @@ describe.skipIf(DEPLOYMENT === undefined || !HAVE_ARTIFACTS)('kanon v2 and KNR-2
         await loadKanonPoseidon(),
         {
           nonce: '12345',
+          asOf: NOW,
           credentials: [
             {
               credDefId,
@@ -606,6 +609,9 @@ describe.skipIf(DEPLOYMENT === undefined || !HAVE_ARTIFACTS)('kanon v2 and KNR-2
               leafIndex: credentials.B.index,
               root: synced.root,
               path: synced.path,
+              issuedAt: synced.issuedAt,
+              revokedAt: synced.revokedAt,
+              blockTimestamp: synced.blockTimestamp,
               referents: ['name'],
               revealed: ['name'],
               predicates: [],
@@ -673,6 +679,81 @@ describe.skipIf(DEPLOYMENT === undefined || !HAVE_ARTIFACTS)('kanon v2 and KNR-2
     const presentation = await present(holderA, req)
     expect(proofOf(presentation).requested_proof.revealed_attrs.degree.raw).toBe('BA')
     expect(await verify(req, presentation)).toBe(true)
+  })
+
+  describe('a request about a past date', () => {
+    let issuedAt: number
+    let revokedAt: number
+
+    beforeAll(async () => {
+      const [status] = await holderA.modules.kanon.syncRevocation(credentials.A.credentialId)
+      issuedAt = status.issuedAt as number
+      revokedAt = status.revokedAt as number
+    })
+
+    // The local chain runs ahead of the wall clock after governance, so the verifier's clock follows `clock` here.
+    async function dated(asOf: number, clock = asOf + 1): Promise<DidCommAttachment> {
+      const now = vi.spyOn(Date, 'now').mockReturnValue(clock * 1000)
+      try {
+        return await request(formats, verifier.modules.kanon.prepareProofRequest(diplomaRequest(credDefId), { asOf: BigInt(asOf) }))
+      } finally {
+        now.mockRestore()
+      }
+    }
+
+    it('a credential revoked since then proves the date, first and last second, and the verifier accepts', async () => {
+      for (const asOf of [issuedAt, revokedAt - 1]) {
+        const req = await dated(asOf)
+        const selected = (await formats.selectCredentialsForRequest(holderA.context, { proofRecord, requestAttachment: req })) as AnonCredsSelectedCredentials
+        expect(selected.attributes.name).toMatchObject({ credentialId: credentials.A.credentialId, revoked: true })
+        expect(await verify(req, await present(holderA, req))).toBe(true)
+      }
+    })
+
+    it('a live credential proves the date too, and the same value fails for another date and for now', async () => {
+      const req = await dated(revokedAt - 1)
+      const presentation = await present(holderB, req)
+      expect(await verify(req, presentation)).toBe(true)
+      for (const name of [`kanon_nonrev_at:${revokedAt}`, 'kanon_nonrev']) {
+        const other = req.getDataAsJson<AnonCredsProofRequest>()
+        other.requested_attributes = { ...other.requested_attributes, kanon_nonrev: { name } }
+        const r = await lastVerifierWarning(() => verify(attachmentOf(other), presentation))
+        expect(r.ok).toBe(false)
+        expect(r.warning).toMatch(/VER-002 failed: kanon_rev_invalid::.*PROOF_INVALID/)
+      }
+    })
+
+    it('refuses at the revoke second, before the issue second and after the synced block', async () => {
+      await expect(present(holderA, await dated(revokedAt))).rejects.toMatchObject({ code: 'credential_revoked' })
+      await expect(present(holderA, await dated(issuedAt - 1))).rejects.toMatchObject({ code: 'not_issued_yet' })
+      const ahead = (await (await issuerClient()).getLatestBlock()).timestamp + 1000
+      await expect(present(holderB, await dated(ahead))).rejects.toMatchObject({ code: 'as_of_in_future' })
+    })
+  })
+
+  it('a revoked credential is shared only when the person names it, and the verifier says kanon_revoked', async () => {
+    const req = await request(formats, diplomaRequest(credDefId))
+    const all = await formats.getCredentialsForRequest(holderA.context, {
+      proofRecord,
+      requestAttachment: req,
+      proofFormats: { anoncreds: { filterByNonRevocationRequirements: false } },
+    })
+    const { credentialId } = credentials.A
+    const pick = <T extends { credentialId: string }>(matches: T[]): T => matches.find((m) => m.credentialId === credentialId) as T
+    const selected: KanonSelectedCredentials = {
+      attributes: { name: pick(all.attributes.name), degree: pick(all.attributes.degree) },
+      predicates: { adult: pick(all.predicates.adult) },
+      selfAttestedAttributes: {},
+    }
+    const accept = async (anoncreds: KanonSelectedCredentials): Promise<DidCommAttachment> =>
+      (await formats.acceptRequest(holderA.context, { proofRecord, requestAttachment: req, attachmentId: 'pres', proofFormats: { anoncreds } })).attachment
+    await expect(accept(selected)).rejects.toMatchObject({ code: 'credential_revoked' })
+
+    const presentation = await accept({ ...selected, shareRevoked: [credentialId] })
+    expect(proofOf(presentation).requested_proof.revealed_attrs.name.raw).toBe('Alice')
+    const r = await lastVerifierWarning(() => verify(req, presentation))
+    expect(r.ok).toBe(false)
+    expect(r.warning).toContain(`VER-002 failed: kanon_revoked::${credDefId}`)
   })
 
   it('VER-001 reads the did layer: a credential issued before governance suspends the issuer DID still verifies (D3)', async () => {

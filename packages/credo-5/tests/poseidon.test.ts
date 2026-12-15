@@ -2,7 +2,7 @@ import type { KanonPoseidon, KanonV2Client, RevocationChunk } from '@ajna-inc/ka
 
 import { CredentialDefinition, CredentialOffer, Schema } from '@hyperledger/anoncreds-shared'
 import { anoncreds } from '@hyperledger/anoncreds-nodejs'
-import { credentialLeaf, kanonPoseidonFrom, loadKanonPoseidon, pathFromChunk, rootFromPath, zeroHashes } from '@ajna-inc/kanon-sdk/v2'
+import { LIVE, credentialLeaf, kanonPoseidonFrom, loadKanonPoseidon, pathFromChunk, rootFromPath, zeroHashes } from '@ajna-inc/kanon-sdk/v2'
 import { AnonCredsLinkSecretRepository, AnonCredsModuleConfig } from '@credo-ts/anoncreds'
 import { W3cCredentialRepository } from '@credo-ts/core'
 import { GenericRecordsApi } from '@credo-ts/core/build/modules/generic-records'
@@ -160,9 +160,17 @@ describe('a holder with an injected Poseidon and no WebAssembly', () => {
     expect(record.content).toMatchObject({ state: 'activating', leaf: leaf.toString() })
 
     const leaves = [leaf, ...new Array<bigint>(255).fill(0n)]
-    chunk = { chunkIndex: 0, leaves, upperSiblings: zeroHashes(poseidon).slice(8, 24), root: 0n, revEpoch: 0, nextIndex: 1 }
-    chunk.root = rootFromPath(poseidon, 0, leaf, pathFromChunk(poseidon, 0, chunk))
-    expect(await sync.refresh(ctx.agentContext, 'cred-1')).toEqual({ credentialId: 'cred-1', credDefId: CRED_DEF_ID, state: 'active', leafIndex: 0, syncedBlock: 12_000 })
+    const times = [2_000_000_000n + (LIVE << 64n), ...new Array<bigint>(255).fill(0n)]
+    chunk = { chunkIndex: 0, leaves, times, upperSiblings: zeroHashes(poseidon).slice(8, 24), root: 0n, revEpoch: 0, nextIndex: 1 }
+    chunk.root = rootFromPath(poseidon, 0, poseidon.entry(leaf, times[0]), pathFromChunk(poseidon, 0, chunk))
+    expect(await sync.refresh(ctx.agentContext, 'cred-1')).toEqual({
+      credentialId: 'cred-1',
+      credDefId: CRED_DEF_ID,
+      state: 'active',
+      leafIndex: 0,
+      syncedBlock: 12_000,
+      issuedAt: 2_000_000_000,
+    })
     expect(loadKanonPoseidon).not.toHaveBeenCalled()
 
     for (const h of [schema, credentialDefinition, credentialDefinitionPrivate, keyCorrectnessProof, offer]) h.handle.clear()

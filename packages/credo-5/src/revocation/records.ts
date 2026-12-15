@@ -32,8 +32,10 @@ export interface KanonRevocationRecordContent {
   syncedBlock?: number
   root?: string
   revEpoch?: number
-  /** A rescan from the request block found no live slot for the leaf, so the stored revoked index stands. */
-  revokedConfirmed?: boolean
+  /** Unix seconds on chain. */
+  issuedAt?: number
+  /** Unix seconds on chain, only on a revoked credential. */
+  revokedAt?: number
   error?: string
 }
 

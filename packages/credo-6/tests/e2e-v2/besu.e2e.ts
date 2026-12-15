@@ -11,7 +11,7 @@ import type {
 } from '@credo-ts/anoncreds'
 import type { AgentContext } from '@credo-ts/core'
 import type { DidCommProofExchangeRecord, DidCommProofFormatAcceptRequestOptions, DidCommProofFormatCreateReturn } from '@credo-ts/didcomm'
-import type { KanonCircuitInput, KanonProof, KanonProver } from '@ajna-inc/kanon-sdk/v2'
+import type { KanonCircuitInput, KanonProof, KanonProver, NonRevocationProofEntry } from '@ajna-inc/kanon-sdk/v2'
 
 import { randomBytes } from 'node:crypto'
 import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
@@ -23,6 +23,7 @@ import { fileURLToPath } from 'node:url'
 import {
   KanonRevocationIssuer,
   KanonV2Client,
+  NOW,
   SnarkjsKanonProver,
   buildOrgDid,
   createNonRevocationPresentation,
@@ -585,8 +586,8 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
     if (reason !== undefined) check(reason.test(o.reason), `${label} reason matches ${reason}`)
   }
 
-  async function revocationState(school: 'A' | 'B', credExId: string): Promise<{ index: number | null; state: string; txs?: Array<Record<string, unknown>>; onChainLeafIsZero: boolean | null }> {
-    const r = await acapy<{ index: number | null; state: string; txs?: Array<Record<string, unknown>>; onChainLeafIsZero: boolean | null }>(schools[school], 'GET', `/did-kanon/v2/revocation/${credExId}`)
+  async function revocationState(school: 'A' | 'B', credExId: string): Promise<{ index: number | null; state: string; txs?: Array<Record<string, unknown>>; revoked_at: number | null }> {
+    const r = await acapy<{ index: number | null; state: string; txs?: Array<Record<string, unknown>>; revoked_at: number | null }>(schools[school], 'GET', `/did-kanon/v2/revocation/${credExId}`)
     check(r.status === 200, `revocation status: ${r.text}`)
     return r.body
   }
@@ -596,7 +597,7 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
     check(r.status === 200, `revoke: ${r.text}`)
     const s = await revocationState(school, credExId)
     check(s.state === 'revoked', `record state revoked, got ${s.state}`)
-    check(s.onChainLeafIsZero === true, 'leafAt(index) == 0 on chain')
+    check(s.revoked_at !== null, 'a revoke date on chain')
     const head = await provider.getBlock('latest')
     return { block: head?.number ?? 0, timestamp: head?.timestamp ?? 0 }
   }
@@ -832,7 +833,7 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
       const two = await verifyCredo(credoVerifier, bob, req)
       check(one.verified === true && two.verified === true && one.nonRev !== undefined && two.nonRev !== undefined, 'both verified and carry kanon_nonrev')
       const [w1, w2] = [decodeNonRevocationWire(one.nonRev as string), decodeNonRevocationWire(two.nonRev as string)]
-      const [e1, e2] = [w1.entries[0], w2.entries[0]]
+      const [e1, e2] = [w1.entries[0], w2.entries[0]] as NonRevocationProofEntry[]
       const shared: string[] = []
       if (w1.tagSalt === w2.tagSalt) shared.push('tagSalt')
       if (w1.presentationTag === w2.presentationTag) shared.push('presentationTag')
@@ -869,7 +870,7 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
         const t = performance.now()
         revokedAt = await revoke('A', issued['A-alice'].credExId)
         metrics.revokeRouteMs = Math.round(performance.now() - t)
-        note(`revoked by cred_ex_id via ACA-Py, leafAt == 0, revoke seen at block ${revokedAt.block}`)
+        note(`revoked by cred_ex_id via ACA-Py, revoke date on chain, revoke seen at block ${revokedAt.block}`)
         const insideAcapy = await verifyAcapy('verifier', alice, req)
         const insideCredo = await verifyCredo(credoVerifier, alice, req)
         const elapsed = (await provider.getBlock('latest'))?.timestamp ?? 0
@@ -923,6 +924,7 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
       try {
         await createNonRevocationPresentation(prover, poseidon, {
           nonce: '424242',
+          asOf: NOW,
           credentials: [
             {
               credDefId: credDefIds.A as string,
@@ -932,6 +934,9 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
               leafIndex: bIndex,
               root: synced.root,
               path: synced.path,
+              issuedAt: synced.issuedAt,
+              revokedAt: synced.revokedAt,
+              blockTimestamp: synced.blockTimestamp,
               referents: ['name'],
               revealed: ['name'],
               predicates: [],
@@ -969,7 +974,7 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
       expectOutcome(note, 'B-bob on ACA-Py while B is SUSPENDED', await verifyAcapy('verifier', bob, req), true)
       expectOutcome(note, 'B-bob on Credo while B is SUSPENDED', await verifyCredo(credoVerifier, bob, req), true)
       await revoke('B', issued['B-bob'].credExId)
-      note('school B revoked B-bob while SUSPENDED: record revoked, leafAt == 0')
+      note('school B revoked B-bob while SUSPENDED: record revoked, revoke date on chain')
     })
 
     await scenario('S17', '(e) revoke while the org is ARCHIVED works, and ARCHIVED still counts for VER-001', async (note) => {
@@ -978,7 +983,7 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
       const req = diplomaRequest(credDefIds.B as string)
       expectOutcome(note, 'B-alice on Credo while B is ARCHIVED', await verifyCredo(credoVerifier, alice, req), true)
       await revoke('B', issued['B-alice'].credExId)
-      note('school B revoked B-alice while ARCHIVED: record revoked, leafAt == 0')
+      note('school B revoked B-alice while ARCHIVED: record revoked, revoke date on chain')
     })
 
     await scenario('S18', 'holders never send a chain transaction', async (note) => {

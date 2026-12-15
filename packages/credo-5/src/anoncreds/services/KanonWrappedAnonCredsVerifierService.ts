@@ -1,12 +1,23 @@
 import type { AnonCredsVerifierService, VerifyProofOptions, VerifyW3cPresentationOptions } from '@credo-ts/anoncreds'
 import type { AgentContext } from '@credo-ts/core'
-import type { AnonCredsPresentationLike, AnonCredsProofRequestLike, BlockHead, KanonV2Client, PresentedCredentialIds } from '@ajna-inc/kanon-sdk/v2'
+import type {
+  AnonCredsPresentationLike,
+  AnonCredsProofRequestLike,
+  BlockHead,
+  KanonV2Client,
+  NonRevocationRequestLike,
+  PresentedCredentialIds,
+} from '@ajna-inc/kanon-sdk/v2'
 
 import { JsonTransformer } from '@credo-ts/core'
 import {
+  NONREV_REFERENT,
+  NOW,
+  decodeNonRevocationWire,
   headLagFailure,
   isKanonReadError,
   kanonCredentialIds,
+  nonRevocationAsOf,
   parseObjectId,
   schemaBindingFailures,
   verifyNonRevocationPresentation,
@@ -22,6 +33,25 @@ const TRUSTED_DID_STATUS = new Set(['APPROVED', 'SUSPENDED', 'ARCHIVED'])
 
 function message(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
+}
+
+/** False only for a request about now or without `kanon_nonrev`. Any other must not pass when nothing revocable was checked. */
+function asksPastDate(request: NonRevocationRequestLike): boolean {
+  try {
+    return (nonRevocationAsOf(request) ?? NOW) !== NOW
+  } catch {
+    return true
+  }
+}
+
+/** Cred defs the holder itself declared revoked. Read apart from VER-002, which can fail before it gets to them. */
+function declaredRevoked(presentation: AnonCredsPresentationLike): string[] {
+  try {
+    const { entries } = decodeNonRevocationWire(presentation.requested_proof.self_attested_attrs?.[NONREV_REFERENT] ?? '')
+    return entries.flatMap((e) => ('revoked' in e ? [e.credDefId] : []))
+  } catch {
+    return []
+  }
 }
 
 interface Ver001Outcome {
@@ -45,8 +75,8 @@ function w3cCredentialIds(options: VerifyW3cPresentationOptions): PresentedCrede
 /**
  * After the AnonCreds proof check passes: VER-001 (every did:kanon cred def authorized, its issuer DID trusted, its
  * VDR active and the presented schema id the one on chain) and then VER-002 (KNR-2 non-revocation for every
- * revocable did:kanon cred def). Both run at one fresh head on the rpc url that served it. Ids from other methods
- * are left alone.
+ * revocable did:kanon cred def, now or at the date in the saved request). Both run at one fresh head on the rpc url
+ * that served it. Ids from other methods are left alone.
  */
 export class KanonWrappedAnonCredsVerifierService implements AnonCredsVerifierService {
   public constructor(
@@ -62,7 +92,7 @@ export class KanonWrappedAnonCredsVerifierService implements AnonCredsVerifierSe
     ]
     const ver001 = await this.checkAuthorization(agentContext, pairs)
     if (!ver001.ok) return false
-    if (!options.proof.identifiers.some((i) => i.cred_def_id.startsWith(KANON_PREFIX))) return true
+    if (!options.proof.identifiers.some((i) => i.cred_def_id.startsWith(KANON_PREFIX)) && !asksPastDate(options.proofRequest)) return true
     return this.checkNonRevocation(agentContext, options, ver001.head, ver001.authorizeAt)
   }
 
@@ -149,6 +179,8 @@ export class KanonWrappedAnonCredsVerifierService implements AnonCredsVerifierSe
     authorizeAt?: (head: BlockHead) => Promise<string[]>
   ): Promise<boolean> {
     const failures: string[] = []
+    let ok = false
+    const presentation = options.proof as unknown as AnonCredsPresentationLike
     const client = await this.connect(failures, 'kanon_rev_rpc: ')
     if (client !== undefined) {
       try {
@@ -156,15 +188,19 @@ export class KanonWrappedAnonCredsVerifierService implements AnonCredsVerifierSe
           client,
           await kanonPoseidon(this.clientService.config),
           options.proofRequest as unknown as AnonCredsProofRequestLike,
-          options.proof as unknown as AnonCredsPresentationLike,
+          presentation,
           { head, authorizeAt }
         )
-        if (!result.ok) failures.push(`${result.reason}::${result.credDefId}: ${result.message}`)
+        ok = result.ok
+        if (!result.ok && result.reason !== 'kanon_revoked') failures.push(`${result.reason}::${result.credDefId}: ${result.message}`)
       } catch (error) {
         failures.push(`kanon_rev_invalid: ${message(error)}`)
       }
     }
-    return this.outcome(agentContext, 'VER-002', failures)
+    if (ok) return true
+    const revoked = declaredRevoked(presentation)
+    if (!asksPastDate(options.proofRequest)) failures.push(...revoked.map((id) => `kanon_revoked::${id}: the holder shared a revoked credential`))
+    return this.outcome(agentContext, 'VER-002', failures, revoked.length === 0)
   }
 
   // KNR-2 rides in the AnonCreds `kanon_nonrev` referent, which a W3C presentation cannot carry.
@@ -187,10 +223,10 @@ export class KanonWrappedAnonCredsVerifierService implements AnonCredsVerifierSe
     return this.outcome(agentContext, 'VER-002', failures)
   }
 
-  private outcome(agentContext: AgentContext, check: 'VER-001' | 'VER-002', failures: string[]): boolean {
+  private outcome(agentContext: AgentContext, check: 'VER-001' | 'VER-002', failures: string[], tolerable = true): boolean {
     if (failures.length === 0) return true
     const text = `KanonWrappedAnonCredsVerifierService: ${check} failed: ${failures.join('; ')}`
-    if (this.clientService.config.authorizationCheck === 'warn') {
+    if (this.clientService.config.authorizationCheck === 'warn' && tolerable) {
       agentContext.config.logger.warn(`${text} (accepted because authorizationCheck is 'warn')`)
       return true
     }

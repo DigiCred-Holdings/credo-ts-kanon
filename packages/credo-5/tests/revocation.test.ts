@@ -1,11 +1,13 @@
 import type { AnonCredsProofRequest } from '@credo-ts/anoncreds'
 import type { InboundMessageContext, ProofExchangeRecord } from '@credo-ts/core'
-import type { KanonCircuitInput, KanonPoseidon, KanonProver, KanonV2Client, RevocationChunk } from '@ajna-inc/kanon-sdk/v2'
+import type { KanonCircuitInput, KanonPoseidon, KanonProver, KanonV2Client, NonRevocationProofEntry, RevocationChunk, SyncedCredential } from '@ajna-inc/kanon-sdk/v2'
 
 import {
   CHUNK_SIZE,
   KANON_PINNED_CIRCUITS,
   KanonRevocationError,
+  LIVE,
+  NOW,
   SnarkjsKanonProver,
   createNonRevocationPresentation,
   credDefFeltOf,
@@ -23,6 +25,7 @@ import { AnonCredsHolderServiceSymbol, AnonCredsLinkSecretRepository, AnonCredsP
 import {
   Attachment,
   AttachmentData,
+  AutoAcceptProof,
   JsonEncoder,
   ProblemReportMessage,
   ProofState,
@@ -44,37 +47,52 @@ import {
   type KanonFetch,
   type KanonRevocationRecordContent,
   PENDING_NONREV_VALUE,
-  hasNonRevReferent,
-  prepareKanonProofRequest,
   toSnarkjsProof,
   withoutNonRevReferent,
 } from '../src/revocation'
+import { receivedAsOf } from '../src/revocation/proofRequest'
 import { saveRevocationRecord } from '../src/revocation/records'
 
 import { BASE_OPTIONS, CIRCUIT_BUILD_DIR, CRED_DEF_ID, HAVE_CIRCUIT_ARTIFACTS, fakeContext, revocationVectors, snarkjsGroth16 } from './helpers'
 
-describe('prepareKanonProofRequest', () => {
+// Issued and revoked dates the tests share, in unix seconds.
+const ISSUED = 1_700_000_000
+const REVOKED = 1_700_000_500
+
+function datedReferent(asOf: number): { kanon_nonrev: { name: string } } {
+  return { kanon_nonrev: { name: `kanon_nonrev_at:${asOf}` } }
+}
+
+describe('proof requests', () => {
   const request = { name: 'p', version: '1', nonce: '1', requested_attributes: { name: { name: 'name' } }, requested_predicates: {} }
+  const api = new KanonApi({} as never, {} as never, {} as never)
 
-  it('adds kanon_nonrev with no restrictions and keeps the rest', () => {
-    const prepared = prepareKanonProofRequest(request)
-    expect(prepared.requested_attributes).toEqual({ name: { name: 'name' }, kanon_nonrev: { name: 'kanon_nonrev' } })
+  it('prepareProofRequest asks about now, or about a past moment, and never swaps one for the other', () => {
+    const now = api.prepareProofRequest(request)
+    expect(now.requested_attributes).toEqual({ name: { name: 'name' }, kanon_nonrev: { name: 'kanon_nonrev' } })
+    expect(api.prepareProofRequest(now)).toEqual(now)
+    const dated = api.prepareProofRequest(request, { asOf: BigInt(ISSUED) })
+    expect(dated.requested_attributes).toEqual({ name: { name: 'name' }, ...datedReferent(ISSUED) })
+    expect(() => api.prepareProofRequest(now, { asOf: BigInt(ISSUED) })).toThrow(KanonRevocationError)
+    expect(() => api.prepareProofRequest(dated)).toThrow(KanonRevocationError)
     expect(request.requested_attributes).toEqual({ name: { name: 'name' } })
-    expect(prepareKanonProofRequest(prepared)).toEqual(prepared)
   })
 
-  it.each([
-    ['restrictions on kanon_nonrev', { kanon_nonrev: { name: 'kanon_nonrev', restrictions: [{ cred_def_id: CRED_DEF_ID }] } }],
-    ['kanon_nonrev under another referent', { leak: { name: 'kanon_nonrev' } }],
-    ['kanon_nonrev in a names group', { group: { names: ['name', 'kanon_nonrev'] } }],
-    ['a different attribute under the kanon_nonrev referent', { kanon_nonrev: { name: 'name' } }],
-  ])('refuses %s', (_name, requested) => {
-    expect(() => hasNonRevReferent(requested)).toThrow(/kanon_nonrev must be requested only/)
-    expect(() => prepareKanonProofRequest({ requested_attributes: requested })).toThrow(KanonRevocationError)
+  it('withoutNonRevReferent drops only kanon_nonrev', () => {
+    expect(withoutNonRevReferent({ ...request, requested_attributes: { name: { name: 'name' }, ...datedReferent(1) } })).toEqual(request)
   })
 
-  it('strips only the kanon_nonrev referent', () => {
-    expect(withoutNonRevReferent({ name: { name: 'name' }, kanon_nonrev: { name: 'kanon_nonrev' } })).toEqual({ name: { name: 'name' } })
+  it('receivedAsOf refuses non_revoked only where a holder can be sure it is past', () => {
+    const received = (kanon: object, to?: number): bigint | undefined =>
+      receivedAsOf({
+        requested_attributes: { name: { name: 'name', restrictions: [{ cred_def_id: CRED_DEF_ID }] }, ...kanon },
+        ...(to !== undefined && { non_revoked: { to } }),
+      })
+    expect(received({})).toBeUndefined()
+    expect(received({ kanon_nonrev: { name: 'kanon_nonrev' } }, 1)).toBe(NOW)
+    expect(received(datedReferent(ISSUED))).toBe(BigInt(ISSUED))
+    expect(received(datedReferent(ISSUED), ISSUED - 60)).toBe(BigInt(ISSUED))
+    expect(() => received(datedReferent(ISSUED), ISSUED - 61)).toThrow(/past non_revoked/)
   })
 })
 
@@ -83,17 +101,21 @@ function attachment(data: unknown): Attachment {
 }
 
 function expectRevokedProblemReport(e: unknown, ctx: ReturnType<typeof fakeContext>, reason: string): void {
-  expect(e).toBeInstanceOf(KanonRevocationError)
   expect(e).toMatchObject({ code: 'credential_revoked', message: reason })
-  const report = (e as { problemReport?: ProblemReportMessage }).problemReport
-  expect(report).toBeInstanceOf(ProblemReportMessage)
-  expect(report?.type).toBe('https://didcomm.org/present-proof/2.0/problem-report')
-  expect(report?.description).toEqual({ code: 'abandoned', en: 'the credential for this proof request is revoked' })
+  expectProblemReport(e, 'the credential for this proof request is revoked')
   expect(ctx.logger.warn).toHaveBeenCalledWith(expect.stringContaining(`refused, credential_revoked: ${reason}`))
 }
 
+function expectProblemReport(e: unknown, text: string): void {
+  expect(e).toBeInstanceOf(KanonRevocationError)
+  const report = (e as { problemReport?: ProblemReportMessage }).problemReport
+  expect(report).toBeInstanceOf(ProblemReportMessage)
+  expect(report?.type).toBe('https://didcomm.org/present-proof/2.0/problem-report')
+  expect(report?.description).toEqual({ code: 'abandoned', en: text })
+}
+
 describe('KanonAnonCredsProofFormatService', () => {
-  const proofRecord = {} as ProofExchangeRecord
+  const proofRecord = { createdAt: new Date() } as ProofExchangeRecord
   const credentialInfo = { credentialId: 'cred-1', attributes: { name: 'Alice' }, credentialDefinitionId: CRED_DEF_ID, schemaId: 's', methodName: 'kanon', linkSecretId: 'ls', revocationRegistryId: null, credentialRevocationId: null, createdAt: new Date(0), updatedAt: new Date(0) }
   const request: AnonCredsProofRequest = {
     name: 'p',
@@ -121,7 +143,15 @@ describe('KanonAnonCredsProofFormatService', () => {
     return { ...credentialInfo, credentialId, updatedAt: new Date(updatedAt) }
   }
 
-  async function storeState(ctx: ReturnType<typeof fakeContext>, credentialId: string, state: KanonRevocationRecordContent['state']): Promise<void> {
+  async function storeState(
+    ctx: ReturnType<typeof fakeContext>,
+    credentialId: string,
+    state: KanonRevocationRecordContent['state'],
+    dates: { issuedAt?: number; revokedAt?: number } = {
+      ...((state === 'active' || state === 'revoked') && { issuedAt: ISSUED }),
+      ...(state === 'revoked' && { revokedAt: REVOKED }),
+    }
+  ): Promise<void> {
     await saveRevocationRecord(ctx.agentContext, {
       version: KANON_REVOCATION_RECORD_VERSION,
       credDefId: CRED_DEF_ID,
@@ -133,6 +163,7 @@ describe('KanonAnonCredsProofFormatService', () => {
       state,
       credentialId,
       leaf: '777',
+      ...dates,
     })
   }
 
@@ -221,6 +252,78 @@ describe('KanonAnonCredsProofFormatService', () => {
     }
   })
 
+  describe('a dated request', () => {
+    const at = (asOf: number): AnonCredsProofRequest => ({ ...request, requested_attributes: { name: { name: 'name' }, ...datedReferent(asOf) } })
+
+    it.each([
+      ['before the revoke: both were live, the newer one wins', REVOKED - 1, ['revoked-new', 'live-old'], 'revoked-new'],
+      ['at the revoke second: only the live one', REVOKED, ['live-old'], 'live-old'],
+      ['before the newer one was issued', ISSUED + 99, ['live-old'], 'live-old'],
+    ])('matches by the dates, %s', async (_name, asOf, usable, picked) => {
+      const { ctx } = holderContext([kanonCredential('live-old', 1000), kanonCredential('revoked-new', 2000)])
+      await storeState(ctx, 'live-old', 'active')
+      await storeState(ctx, 'revoked-new', 'revoked', { issuedAt: ISSUED + 100, revokedAt: REVOKED })
+      const service = new KanonAnonCredsProofFormatService()
+      const found = await service.getCredentialsForRequest(ctx.agentContext, { proofRecord, requestAttachment: attachment(at(asOf)) })
+      expect(found.attributes.name.map((m) => m.credentialId)).toEqual(usable)
+      expect(found.attributes.name.find((m) => m.credentialId === 'revoked-new')?.revoked).toBe(usable.includes('revoked-new') ? true : undefined)
+      const selected = await service.selectCredentialsForRequest(ctx.agentContext, { proofRecord, requestAttachment: attachment(at(asOf)) })
+      expect(selected.attributes.name.credentialId).toBe(picked)
+      expect(selected.selfAttestedAttributes).toEqual({ kanon_nonrev: PENDING_NONREV_VALUE })
+    })
+
+    it.each([
+      [REVOKED, 'credential_revoked', 'the credential for this proof request was revoked at the requested time'],
+      [ISSUED - 1, 'not_issued_yet', 'the credential for this proof request was not issued yet at the requested time'],
+    ])('refuses when no match was live at %i', async (asOf, code, text) => {
+      const { ctx } = holderContext()
+      await storeState(ctx, 'cred-1', 'revoked')
+      const e = await new KanonAnonCredsProofFormatService()
+        .acceptRequest(ctx.agentContext, { proofRecord, requestAttachment: attachment(at(asOf)), attachmentId: 'presentation' })
+        .catch((x: unknown) => x)
+      expect(e).toMatchObject({ code })
+      expectProblemReport(e, text)
+    })
+
+    it('is never accepted automatically, and a request for now keeps the agent setting', async () => {
+      const { ctx } = holderContext()
+      const service = new KanonAnonCredsProofFormatService()
+      const received = async (asked: AnonCredsProofRequest): Promise<ProofExchangeRecord> => {
+        const record = { autoAcceptProof: AutoAcceptProof.Always } as ProofExchangeRecord
+        await service.processRequest(ctx.agentContext, { proofRecord: record, attachment: attachment(asked) })
+        return record
+      }
+      expect((await received(at(ISSUED))).autoAcceptProof).toBe(AutoAcceptProof.Never)
+      expect((await received(request)).autoAcceptProof).toBe(AutoAcceptProof.Always)
+      const same = { proofRecord, proposalAttachment: attachment(at(ISSUED)), requestAttachment: attachment(at(ISSUED)) }
+      expect(await service.shouldAutoRespondToProposal(ctx.agentContext, same)).toBe(false)
+      expect(await service.shouldAutoRespondToRequest(ctx.agentContext, same)).toBe(false)
+    })
+
+    it('createRequest keeps a valid date and refuses one that is not past', async () => {
+      const { ctx } = holderContext()
+      const create = async (asOf: number): Promise<AnonCredsProofRequest> =>
+        (
+          await new KanonAnonCredsProofFormatService().createRequest(ctx.agentContext, { proofRecord, proofFormats: { anoncreds: at(asOf) } })
+        ).attachment.getDataAsJson<AnonCredsProofRequest>()
+      expect((await create(ISSUED)).requested_attributes).toEqual(at(ISSUED).requested_attributes)
+      await expect(create(Math.floor(Date.now() / 1000) + 60)).rejects.toMatchObject({ code: 'as_of_in_future' })
+    })
+  })
+
+  it.each([
+    ['another name', { kanon_nonrev: { name: 'kanon_nonrev_at:01' } }],
+    ['restrictions', { kanon_nonrev: { name: 'kanon_nonrev', restrictions: [{ cred_def_id: CRED_DEF_ID }] } }],
+    ['another referent', { leak: { name: 'kanon_nonrev' } }],
+  ])('processRequest refuses kanon_nonrev with %s and says so', async (_name, requested) => {
+    const { ctx } = holderContext()
+    const e = await new KanonAnonCredsProofFormatService()
+      .processRequest(ctx.agentContext, { proofRecord, attachment: attachment({ ...request, requested_attributes: requested }) })
+      .catch((x: unknown) => x)
+    expect(e).toMatchObject({ code: 'invalidRequest' })
+    expectProblemReport(e, 'the proof request asks for did:kanon non-revocation in a way that is not supported')
+  })
+
   it('abandons the holder exchange only when the dispatcher sends the refusal, over a connection', async () => {
     const { ctx } = holderContext([kanonCredential('revoked-old', 1000)])
     await storeState(ctx, 'revoked-old', 'revoked')
@@ -265,7 +368,7 @@ describe('KanonAnonCredsProofFormatService', () => {
     expect(a.getDataAsJson<AnonCredsProofRequest>().requested_attributes).toEqual({ name: { name: 'name' }, kanon_nonrev: { name: 'kanon_nonrev' } })
   })
 
-  describe('a past date', () => {
+  describe('a past non_revoked', () => {
     const INDY = 'WgWxqztrNooG92RXvxSTWv:3:CL:20:tag'
     const CREATED = 1_700_000_000
     const record = { createdAt: new Date(CREATED * 1000) } as ProofExchangeRecord
@@ -291,9 +394,7 @@ describe('KanonAnonCredsProofFormatService', () => {
       const { ctx } = holderContext()
       const create = (anoncreds: AnonCredsProofRequest): Promise<unknown> =>
         new KanonAnonCredsProofFormatService().createRequest(ctx.agentContext, { proofRecord: record, proofFormats: { anoncreds } })
-      const refused = /requested_predicates\.age asks for non-revocation at a past date \(non_revoked\.to 1699999939\)/
-      await expect(create(dated(CRED_DEF_ID, past))).rejects.toThrow(refused)
-      expect(() => prepareKanonProofRequest(dated(CRED_DEF_ID, undefined, past))).toThrow(refused)
+      await expect(create(dated(CRED_DEF_ID, past))).rejects.toThrow(/requested_predicates\.age has a past non_revoked\.to 1699999939/)
       const current = { from: 0, to: Math.floor(Date.now() / 1000) }
       for (const ok of [dated(CRED_DEF_ID), dated(CRED_DEF_ID, current, past), dated(INDY, past, past), dated(undefined, past)]) {
         await expect(create(ok)).resolves.toBeDefined()
@@ -304,7 +405,7 @@ describe('KanonAnonCredsProofFormatService', () => {
       const { ctx } = holderContext()
       const accept = (proposal: AnonCredsProofRequest): Promise<unknown> =>
         new KanonAnonCredsProofFormatService().acceptProposal(ctx.agentContext, { proofRecord: record, proposalAttachment: attachment(proposal) })
-      await expect(accept(dated(CRED_DEF_ID, past))).rejects.toThrow(/past date/)
+      await expect(accept(dated(CRED_DEF_ID, past))).rejects.toThrow(/past non_revoked/)
       await expect(accept(dated(CRED_DEF_ID, now))).resolves.toBeDefined()
     })
 
@@ -359,6 +460,9 @@ describe('KanonAnonCredsProofFormatService', () => {
 
     const again = await service.acceptProposal(ctx.agentContext, { proofRecord, proposalAttachment: accepted.attachment, attachmentId: 'req' })
     expect(again.attachment.getDataAsJson<AnonCredsProofRequest>().requested_attributes).toEqual(request.requested_attributes)
+    const datedProposal = { ...proposal, requested_attributes: { ...proposal.requested_attributes, ...datedReferent(ISSUED) } }
+    const undated = await service.acceptProposal(ctx.agentContext, { proofRecord, proposalAttachment: attachment(datedProposal), attachmentId: 'req' })
+    expect(undated.attachment.getDataAsJson<AnonCredsProofRequest>().requested_attributes).toEqual(request.requested_attributes)
     const leaky = { ...proposal, requested_attributes: { ...proposal.requested_attributes, other: { name: 'kanon_nonrev' } } }
     await expect(service.acceptProposal(ctx.agentContext, { proofRecord, proposalAttachment: attachment(leaky), attachmentId: 'req' })).rejects.toMatchObject({
       code: 'invalidRequest',
@@ -424,9 +528,11 @@ describe('KanonProverProvider', () => {
     const pr = v.presentation
     const st = subProofStatement(pr.proofRequest, pr.requestedProof, 0)
     const h = v.holders[pr.holderIndex]
+    const entry = v.tree.final.livePaths.find((x: { index: number }) => x.index === pr.leafIndex)
     return (
       await createNonRevocationPresentation(prover, await loadKanonPoseidon(), {
         nonce: pr.nonce,
+        asOf: BigInt(pr.asOf),
         tagSalt: BigInt(pr.tagSalt),
         credentials: [
           {
@@ -436,7 +542,10 @@ describe('KanonProverProvider', () => {
             secret: { lsLo: BigInt(h.lsLo), lsHi: BigInt(h.lsHi), blind: BigInt(h.blind) },
             leafIndex: pr.leafIndex,
             root: BigInt(v.tree.final.root),
-            path: (v.tree.final.livePaths as { index: number; pathElements: string[] }[]).find((x) => x.index === pr.leafIndex)!.pathElements.map(BigInt),
+            path: entry.pathElements.map(BigInt),
+            issuedAt: BigInt(entry.issuedAt),
+            revokedAt: BigInt(entry.revokedAt),
+            blockTimestamp: 2_100_000_000,
             referents: st.referents,
             revealed: st.revealed.map((r) => r.name),
             predicates: st.predicates,
@@ -496,7 +605,7 @@ describe('KanonProverProvider', () => {
     const custom = { prove: (input: KanonCircuitInput) => snarkjs.prove(input) }
     const wrapped = await new KanonProverProvider(config({ prover: custom, proofVerifier })).proverFor(client().c, 'wyedu', 1)
     const wire = decodeNonRevocationWire(await presentWith(wrapped))
-    expect(wire.entries[0].proof).toHaveLength(8)
+    expect((wire.entries[0] as NonRevocationProofEntry).proof).toHaveLength(8)
     expect(proofVerifier).toHaveBeenCalledTimes(1)
     await expect(proofVerifier.mock.results[0].value).resolves.toBe(true)
   })
@@ -629,27 +738,31 @@ describe('KanonRevocationSyncService', () => {
     zeros = zeroHashes(poseidon)
   })
 
-  function tree(leaves: bigint[]): RevocationChunk {
-    const chunkLeaves = new Array<bigint>(CHUNK_SIZE).fill(0n)
-    leaves.forEach((l, i) => (chunkLeaves[i] = l))
-    const chunk: RevocationChunk = { chunkIndex: 0, leaves: chunkLeaves, upperSiblings: zeros.slice(8, 24), root: 0n, revEpoch: 0, nextIndex: leaves.length }
-    chunk.root = rootFromPath(poseidon, 0, chunkLeaves[0], pathFromChunk(poseidon, 0, chunk))
+  function tree({ leaves, revoked = {} }: { leaves: bigint[]; revoked?: Record<number, number> }): RevocationChunk {
+    const pad = (values: bigint[]): bigint[] => [...values, ...new Array<bigint>(CHUNK_SIZE - values.length).fill(0n)]
+    const times = leaves.map((l, i) => (l === 0n ? 0n : BigInt(ISSUED) + ((revoked[i] === undefined ? LIVE : BigInt(revoked[i])) << 64n)))
+    const chunk: RevocationChunk = { chunkIndex: 0, leaves: pad(leaves), times: pad(times), upperSiblings: zeros.slice(8, 24), root: 0n, revEpoch: 0, nextIndex: leaves.length }
+    chunk.root = rootFromPath(poseidon, 0, poseidon.entry(chunk.leaves[0], chunk.times[0]), pathFromChunk(poseidon, 0, chunk))
     return chunk
   }
 
-  function setup(chain: { leaves: bigint[]; logs: { index: number; leaf: bigint }[]; leafAt?: (i: number) => bigint }): {
+  function rootOf(synced: SyncedCredential, index: number, leaf: bigint): bigint {
+    return rootFromPath(poseidon, index, poseidon.entry(leaf, synced.issuedAt + (synced.revokedAt << 64n)), synced.path)
+  }
+
+  function setup(chain: { leaves: bigint[]; revoked?: Record<number, number>; logs: { index: number; leaf: bigint }[] }): {
     ctx: ReturnType<typeof fakeContext>
     sync: KanonRevocationSyncService
     store: MemoryGenericRecords
     client: Record<string, ReturnType<typeof vi.fn>>
   } {
-    const chunk = tree(chain.leaves)
+    const chunk = tree(chain)
     const client = {
       getLatestBlock: vi.fn(async () => ({ number: 12_000, timestamp: Math.floor(Date.now() / 1000) })),
       findLeafInserted: vi.fn(async (_id: string, from: number, to: number) =>
         chain.logs.filter(() => from <= 11_000 && 11_000 <= to).map((l) => ({ ...l, blockNumber: 11_000, txHash: '0x' }))
       ),
-      getRevocationLeaf: vi.fn(async (_id: string, i: number) => (chain.leafAt ?? ((k: number): bigint => chunk.leaves[k]))(i)),
+      getRevocationEntry: vi.fn(),
       getRevocationRegistryState: vi.fn().mockResolvedValue({ exists: true, circuit: 1, nextIndex: chunk.nextIndex, revokedCount: 0, revEpoch: 0, revEpochStartedAt: 0, createdAt: 0, root: chunk.root }),
       getRevocationChunk: vi.fn().mockResolvedValue(chunk),
     }
@@ -683,12 +796,12 @@ describe('KanonRevocationSyncService', () => {
     const pages = client.findLeafInserted.mock.calls.map((c) => [c[1], c[2]])
     expect(pages[0]).toEqual([100, 5099])
     expect(pages.every(([from, to]) => (to as number) - (from as number) < 5000)).toBe(true)
-    expect(client.getRevocationLeaf).not.toHaveBeenCalled()
+    expect(client.getRevocationEntry).not.toHaveBeenCalled()
     expect(client.getRevocationChunk).toHaveBeenCalledWith(CRED_DEF_ID, 0)
 
     const { synced, record } = await sync.proofMaterial(ctx.agentContext, 'cred-1')
     expect(record.content.circuit).toBe(1)
-    expect(rootFromPath(poseidon, 1, 777n, synced.path)).toBe(synced.root)
+    expect(rootOf(synced, 1, 777n)).toBe(synced.root)
   })
 
   it('stays activating and moves its checkpoint, then fails after an hour', async () => {
@@ -703,16 +816,24 @@ describe('KanonRevocationSyncService', () => {
     expect(await old.sync.refresh(old.ctx.agentContext, 'cred-1')).toMatchObject({ state: 'failed', error: expect.stringMatching(/^revocation registration failed/) })
   })
 
-  it('marks a zero leaf revoked and refuses to prove it', async () => {
-    const { ctx, sync } = setup({ leaves: [5n, 0n], logs: [{ index: 1, leaf: 777n }] })
+  it('keeps a revoked credential with its dates, syncs it on every refreshAll, and still hands out its path', async () => {
+    const { ctx, sync, client } = setup({ leaves: [5n, 777n], revoked: { 1: REVOKED }, logs: [{ index: 1, leaf: 777n }] })
     await storeRecord(ctx, {})
-    expect(await sync.refresh(ctx.agentContext, 'cred-1')).toMatchObject({ state: 'revoked', leafIndex: 1 })
-    await expect(sync.proofMaterial(ctx.agentContext, 'cred-1')).rejects.toMatchObject({ code: 'credential_revoked' })
+    const revoked = { state: 'revoked', leafIndex: 1, issuedAt: ISSUED, revokedAt: REVOKED }
+    expect(await sync.refresh(ctx.agentContext, 'cred-1')).toMatchObject(revoked)
+    client.getRevocationChunk.mockClear()
+    expect(await sync.refreshAll(ctx.agentContext)).toEqual([expect.objectContaining(revoked)])
+    expect(client.getRevocationChunk).toHaveBeenCalledTimes(1)
+    expect(await sync.status(ctx.agentContext, 'cred-1')).toMatchObject(revoked)
+    const { synced } = await sync.proofMaterial(ctx.agentContext, 'cred-1')
+    expect(synced).toMatchObject({ revoked: true, issuedAt: BigInt(ISSUED), revokedAt: BigInt(REVOKED) })
+    expect(rootOf(synced, 1, 777n)).toBe(synced.root)
   })
 
-  it('acceptRequest answers a leaf the sync right before the proof finds zeroed with the problem report', async () => {
-    const { ctx, sync } = setup({ leaves: [5n, 0n], logs: [{ index: 1, leaf: 777n }] })
-    await storeRecord(ctx, {})
+  it('acceptRequest answers a credential the sync right before the proof finds revoked with the problem report', async () => {
+    const { ctx, sync } = setup({ leaves: [5n, 777n], revoked: { 1: REVOKED }, logs: [{ index: 1, leaf: 777n }] })
+    await storeRecord(ctx, { attrNames: ['name'], encodedValues: { name: '11' } })
+    ctx.registered.set(AnonCredsLinkSecretRepository, { getByLinkSecretId: async () => ({ linkSecretId: 'ls', value: '123456789' }) })
     const client = (await ctx.service.client()) as unknown as Record<string, unknown>
     client.getRevocationOf = async () => ({ status: 'APPROVED', revRegId: 'r' })
     const inner = { createProof: vi.fn() }
@@ -734,7 +855,8 @@ describe('KanonRevocationSyncService', () => {
           proofFormats: { anoncreds: selected as never },
         })
         .catch((x: unknown) => x)
-      expectRevokedProblemReport(e, ctx, 'credential cred-1 is revoked')
+      expectRevokedProblemReport(e, ctx, `the ${CRED_DEF_ID} credential was revoked at ${REVOKED}`)
+      expect(e).toMatchObject({ revokedAt: BigInt(REVOKED) })
       expect(stockCreateProof).toHaveBeenCalledTimes(1)
       expect(inner.createProof).not.toHaveBeenCalled()
     } finally {
@@ -750,6 +872,7 @@ describe('KanonRevocationSyncService', () => {
 
   interface LiveChain {
     leaves: bigint[]
+    revoked?: Record<number, number>
     logs: { index: number; leaf: bigint; blockNumber: number }[]
     head?: number
   }
@@ -761,14 +884,14 @@ describe('KanonRevocationSyncService', () => {
       findLeafInserted: vi.fn(async (_id: string, from: number, to: number) =>
         chain.logs.filter((l) => from <= l.blockNumber && l.blockNumber <= to).map((l) => ({ ...l, txHash: '0x' }))
       ),
-      getRevocationLeaf: vi.fn(async () => {
-        throw new Error('leafAt names the exact index to the RPC')
+      getRevocationEntry: vi.fn(async () => {
+        throw new Error('entryAt names the exact index to the RPC')
       }),
       getRevocationRegistryState: vi.fn(async () => {
-        const chunk = tree(chain.leaves)
+        const chunk = tree(chain)
         return { exists: true, circuit: 1, nextIndex: chunk.nextIndex, revokedCount: 0, revEpoch: 0, revEpochStartedAt: 0, createdAt: 0, root: chunk.root }
       }),
-      getRevocationChunk: vi.fn(async () => tree(chain.leaves)),
+      getRevocationChunk: vi.fn(async () => tree(chain)),
     }
     const ctx = fakeContext(client as unknown as Partial<KanonV2Client>)
     const store = new MemoryGenericRecords()
@@ -794,7 +917,7 @@ describe('KanonRevocationSyncService', () => {
     expect(await sync.refreshAll(ctx.agentContext)).toEqual([expect.objectContaining({ state: 'active', leafIndex: 1 })])
     expect(stored(store).error).toBeUndefined()
     const { synced } = await sync.proofMaterial(ctx.agentContext, 'cred-1')
-    expect(rootFromPath(poseidon, 1, 777n, synced.path)).toBe(synced.root)
+    expect(rootOf(synced, 1, 777n)).toBe(synced.root)
   })
 
   it('F53: the checkpoint never moves past the head the log scan really reached', async () => {
@@ -807,29 +930,18 @@ describe('KanonRevocationSyncService', () => {
     expect(status).toMatchObject({ state: 'active', leafIndex: 1 })
   })
 
-  it('F73: one lying sync that zeroes the leaf does not stick, the next honest read makes it active again', async () => {
+  it('F73: one lying sync that shows a revoke date does not stick, the next honest read makes it active again', async () => {
     const chain: LiveChain = { leaves: [5n, 777n, 9n], logs: [{ index: 1, leaf: 777n, blockNumber: 11_000 }] }
-    const { ctx, sync } = liveSetup(chain)
+    const { ctx, sync, store } = liveSetup(chain)
     await storeRecord(ctx, {})
     expect(await sync.refresh(ctx.agentContext, 'cred-1')).toMatchObject({ state: 'active', leafIndex: 1 })
 
-    chain.leaves = [5n, 0n, 9n]
-    expect(await sync.refresh(ctx.agentContext, 'cred-1')).toMatchObject({ state: 'revoked' })
-    chain.leaves = [5n, 777n, 9n]
+    chain.revoked = { 1: REVOKED }
+    expect(await sync.refresh(ctx.agentContext, 'cred-1')).toMatchObject({ state: 'revoked', revokedAt: REVOKED })
+    chain.revoked = {}
     const { record } = await sync.proofMaterial(ctx.agentContext, 'cred-1')
     expect(record.content).toMatchObject({ state: 'active', leafIndex: 1 })
-  })
-
-  it('the timer leaves a confirmed revoked credential alone, a no-arg syncRevocation reads it again', async () => {
-    const chain: LiveChain = { leaves: [5n, 777n], logs: [{ index: 1, leaf: 777n, blockNumber: 11_000 }] }
-    const { ctx, sync, client } = liveSetup(chain)
-    await storeRecord(ctx, { state: 'revoked', leafIndex: 1, revokedConfirmed: true })
-    expect(await sync.refreshAll(ctx.agentContext)).toEqual([])
-    expect(client.getRevocationChunk).not.toHaveBeenCalled()
-
-    const api = new KanonApi(ctx.agentContext, sync, {} as never)
-    expect(await api.syncRevocation()).toEqual([expect.objectContaining({ credentialId: 'cred-1', state: 'active', leafIndex: 1, syncedBlock: 12_000 })])
-    expect(await api.revocationStatus('cred-1')).toMatchObject({ state: 'active' })
+    expect(stored(store).revokedAt).toBeUndefined()
   })
 
   it('returns a stale RPC head as syncError and keeps the stored state, the next fresh sync clears it', async () => {
@@ -853,13 +965,6 @@ describe('KanonRevocationSyncService', () => {
     expect(fresh).not.toHaveProperty('syncError')
   })
 
-  it('F73: a truly revoked leaf stays revoked on every read', async () => {
-    const { ctx, sync } = liveSetup({ leaves: [5n, 0n], logs: [{ index: 1, leaf: 777n, blockNumber: 11_000 }] })
-    await storeRecord(ctx, {})
-    for (let i = 0; i < 3; i++) expect(await sync.refresh(ctx.agentContext, 'cred-1')).toMatchObject({ state: 'revoked', leafIndex: 1 })
-    await expect(sync.proofMaterial(ctx.agentContext, 'cred-1')).rejects.toMatchObject({ code: 'credential_revoked' })
-  })
-
   it('F73: a forged LeafInserted that pinned a wrong index is dropped, and activation runs again from the request block', async () => {
     const chain: LiveChain = { leaves: [5n, 777n, 9n, 777n], logs: [{ index: 1, leaf: 777n, blockNumber: 11_000 }] }
     const { ctx, sync, client } = liveSetup(chain)
@@ -872,26 +977,10 @@ describe('KanonRevocationSyncService', () => {
     expect(await sync.refresh(ctx.agentContext, 'cred-1')).toMatchObject({ state: 'active', leafIndex: 3 })
     expect(client.findLeafInserted.mock.calls[0][1]).toBe(50)
     const { synced } = await sync.proofMaterial(ctx.agentContext, 'cred-1')
-    expect(rootFromPath(poseidon, 3, 777n, synced.path)).toBe(synced.root)
+    expect(rootOf(synced, 3, 777n)).toBe(synced.root)
   })
 
-  it('F73: a forged LeafInserted that names a revoked index does not pin the credential there, the next sync moves it to its live index', async () => {
-    const chain: LiveChain = { leaves: [5n, 0n, 777n], logs: [{ index: 1, leaf: 777n, blockNumber: 11_000 }] }
-    const { ctx, sync, store, client } = liveSetup(chain)
-    await storeRecord(ctx, { issuedStartBlock: 50 })
-    expect(await sync.refresh(ctx.agentContext, 'cred-1')).toMatchObject({ state: 'revoked', leafIndex: 1 })
-    expect(stored(store).revokedConfirmed).toBeUndefined()
-
-    chain.logs = [{ index: 2, leaf: 777n, blockNumber: 11_000 }]
-    client.findLeafInserted.mockClear()
-    expect(await sync.refreshAll(ctx.agentContext)).toEqual([expect.objectContaining({ state: 'active', leafIndex: 2 })])
-    expect(client.findLeafInserted.mock.calls[0][1]).toBe(50)
-    expect(stored(store).revokedConfirmed).toBeUndefined()
-    const { synced } = await sync.proofMaterial(ctx.agentContext, 'cred-1')
-    expect(rootFromPath(poseidon, 2, 777n, synced.path)).toBe(synced.root)
-  })
-
-  it('F73: activation skips a forged log whose slot is 0 or another leaf when the live log is also there', async () => {
+  it('F73: activation skips a forged log whose slot is empty or holds another leaf when the real log is also there', async () => {
     const chain: LiveChain = {
       leaves: [5n, 0n, 6n, 777n],
       logs: [
@@ -903,19 +992,6 @@ describe('KanonRevocationSyncService', () => {
     const { ctx, sync } = liveSetup(chain)
     await storeRecord(ctx, {})
     expect(await sync.refresh(ctx.agentContext, 'cred-1')).toMatchObject({ state: 'active', leafIndex: 3 })
-  })
-
-  it('F73: a revoked credential is rescanned once, then the timer leaves it alone', async () => {
-    const { ctx, sync, store, client } = liveSetup({ leaves: [5n, 0n], logs: [{ index: 1, leaf: 777n, blockNumber: 11_000 }] })
-    await storeRecord(ctx, {})
-    await sync.refresh(ctx.agentContext, 'cred-1')
-    expect(client.findLeafInserted).toHaveBeenCalledTimes(3)
-    expect(await sync.refreshAll(ctx.agentContext)).toEqual([expect.objectContaining({ state: 'revoked', leafIndex: 1 })])
-    expect(client.findLeafInserted).toHaveBeenCalledTimes(6)
-    expect(stored(store).revokedConfirmed).toBe(true)
-    expect(await sync.refreshAll(ctx.agentContext)).toEqual([])
-    expect(await sync.refresh(ctx.agentContext, 'cred-1')).toMatchObject({ state: 'revoked', leafIndex: 1 })
-    expect(client.findLeafInserted).toHaveBeenCalledTimes(6)
   })
 
   it('takes the circuit from the registryOf read checked against the chunk, on every sync', async () => {
@@ -974,7 +1050,16 @@ describe('KanonWrappedAnonCredsHolderService.createProof (F9)', () => {
   const ORG_B = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
   const credDefIn = (vdr: string, org: string, uuid: string): string => `did:kanon:${vdr}:org:${org}/anoncreds/v0/CLAIM_DEF/${uuid}`
 
-  async function prove(credDefs: { id: string; circuit: number }[]): Promise<{
+  interface Held {
+    id: string
+    circuit: number
+    revokedAt?: number
+  }
+
+  async function prove(
+    credDefs: Held[],
+    { asOf, shareRevoked }: { asOf?: number; shareRevoked?: string[] } = {}
+  ): Promise<{
     wire: ReturnType<typeof decodeNonRevocationWire>
     inputs: Map<string, KanonCircuitInput[]>
     proverFor: ReturnType<typeof vi.fn>
@@ -1000,7 +1085,7 @@ describe('KanonWrappedAnonCredsHolderService.createProof (F9)', () => {
       proofMaterial: async (_ctx: unknown, credentialId: string) => ({
         record: {
           content: {
-            circuit: (byCredential.get(credentialId) as { circuit: number }).circuit,
+            circuit: (byCredential.get(credentialId) as Held).circuit,
             linkSecretId: 'ls',
             blind: '7',
             leafIndex: 0,
@@ -1008,7 +1093,13 @@ describe('KanonWrappedAnonCredsHolderService.createProof (F9)', () => {
             encodedValues: { name: '11' },
           },
         },
-        synced: { root: 1n, path: new Array(24).fill(0n) },
+        synced: {
+          root: 1n,
+          path: new Array(24).fill(0n),
+          issuedAt: BigInt(ISSUED),
+          revokedAt: BigInt((byCredential.get(credentialId) as Held).revokedAt ?? LIVE),
+          blockTimestamp: REVOKED + 100,
+        },
       }),
     }
     const ctx = fakeContext({ getRevocationOf: async () => ({ status: 'APPROVED', revRegId: 'r' }) } as unknown as Partial<KanonV2Client>)
@@ -1022,13 +1113,14 @@ describe('KanonWrappedAnonCredsHolderService.createProof (F9)', () => {
       name: 'p',
       version: '1',
       nonce: '5',
-      requested_attributes: { ...Object.fromEntries(credDefs.map((_d, i) => [`a${i}`, { name: 'name' }])), kanon_nonrev: { name: 'kanon_nonrev' } },
+      requested_attributes: { ...Object.fromEntries(credDefs.map((_d, i) => [`a${i}`, { name: 'name' }])), ...(asOf === undefined ? { kanon_nonrev: { name: 'kanon_nonrev' } } : datedReferent(asOf)) },
       requested_predicates: {},
     }
     const out = (await holder.createProof(ctx.agentContext, {
       proofRequest,
-      selectedCredentials: { attributes, predicates: {}, selfAttestedAttributes: {} },
+      selectedCredentials: { attributes, predicates: {}, selfAttestedAttributes: {}, shareRevoked },
     } as never)) as unknown as { selectedCredentials: { selfAttestedAttributes: Record<string, string> } }
+    expect(out.selectedCredentials).not.toHaveProperty('shareRevoked')
     return { wire: decodeNonRevocationWire(out.selectedCredentials.selfAttestedAttributes.kanon_nonrev), inputs, proverFor }
   }
 
@@ -1044,9 +1136,41 @@ describe('KanonWrappedAnonCredsHolderService.createProof (F9)', () => {
       const seen = inputs.get(keys[i]) as KanonCircuitInput[]
       expect(seen).toHaveLength(1)
       expect(seen[0].credDefFelt).toBe(credDefFeltOf(d.id))
-      expect(wire.entries[i].proof).toEqual(new Array(8).fill(String(d.circuit)))
+      expect(seen[0].asOf).toBe(NOW)
+      expect((wire.entries[i] as NonRevocationProofEntry).proof).toEqual(new Array(8).fill(String(d.circuit)))
       expect(String(seen[0].tagSalt)).toBe(wire.tagSalt)
       expect(String(seen[0].presentationTag)).toBe(wire.presentationTag)
     })
+  })
+
+  const LIVE_CRED: Held = { id: credDefIn('wyedu', ORG_A, '1c6e9d2a-5b7f-4c3e-8a9d-0e1f2a3b4c5d'), circuit: 2 }
+  const REVOKED_CRED: Held = { id: credDefIn('wyedu', ORG_B, '2c6e9d2a-5b7f-4c3e-8a9d-0e1f2a3b4c5d'), circuit: 2, revokedAt: REVOKED }
+
+  it('proves a past date for a live and a revoked credential, with nothing about the date in the value', async () => {
+    const { wire, inputs } = await prove([LIVE_CRED, REVOKED_CRED], { asOf: REVOKED - 1 })
+    expect(inputs.get('wyedu:2')?.map((i) => [i.asOf, i.issuedAt, i.revokedAt])).toEqual([
+      [BigInt(REVOKED - 1), BigInt(ISSUED), LIVE],
+      [BigInt(REVOKED - 1), BigInt(ISSUED), BigInt(REVOKED)],
+    ])
+    expect(Object.keys(wire).sort()).toEqual(['entries', 'presentationTag', 'tagSalt', 'v'])
+    expect(wire.entries.every((e) => !('revoked' in e))).toBe(true)
+  })
+
+  it.each([
+    ['credential_revoked', REVOKED],
+    ['not_issued_yet', ISSUED - 1],
+    ['as_of_in_future', REVOKED + 100],
+  ])('refuses a past date with %s, shareRevoked or not', async (code, asOf) => {
+    const held = code === 'as_of_in_future' ? LIVE_CRED : REVOKED_CRED
+    await expect(prove([held], { asOf })).rejects.toMatchObject({ code })
+    await expect(prove([held], { asOf, shareRevoked: ['cred-0'] })).rejects.toMatchObject({ code })
+  })
+
+  it('shares a revoked credential only when the person named it, and still proves the others', async () => {
+    await expect(prove([LIVE_CRED, REVOKED_CRED])).rejects.toMatchObject({ code: 'credential_revoked', revokedAt: BigInt(REVOKED) })
+    await expect(prove([LIVE_CRED, REVOKED_CRED], { shareRevoked: ['cred-0'] })).rejects.toMatchObject({ code: 'credential_revoked' })
+    const { wire, inputs } = await prove([LIVE_CRED, REVOKED_CRED], { shareRevoked: ['cred-0', 'cred-1'] })
+    expect(inputs.get('wyedu:2')).toHaveLength(1)
+    expect(wire.entries).toEqual([expect.objectContaining({ credDefId: LIVE_CRED.id, root: '1' }), { credDefId: REVOKED_CRED.id, referents: ['a1'], revoked: true }])
   })
 })

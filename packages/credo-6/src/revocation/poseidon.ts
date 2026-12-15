@@ -1,13 +1,14 @@
 import type { KanonModuleConfig } from '../KanonModuleConfig'
 import type { KanonPoseidon } from '@ajna-inc/kanon-sdk/v2'
 
-import { KanonRevocationError, loadKanonPoseidon } from '@ajna-inc/kanon-sdk/v2'
+import { KanonRevocationError, LIVE, loadKanonPoseidon } from '@ajna-inc/kanon-sdk/v2'
 
 const ATTRS = Array.from({ length: 16 }, (_, i) => BigInt(i + 1))
 
 // circomlibjs 0.1.7 values, one per arity the circuit and the on-chain PoseidonT4 use.
 const VECTORS: readonly [string, (p: KanonPoseidon) => bigint, bigint][] = [
   ['node', (p) => p.node(1n, 2n), 12448107141648110753339079111365879398049652284040593012870233782552794396784n],
+  ['entry', (p) => p.entry(1n, 1n + (LIVE << 64n)), 369924826950614826195279512656876013421473229412376029860100704348978626057n],
   ['holderCommit', (p) => p.holderCommit(1n, 2n, 3n), 10266023746374885528328594239881974975172802969912107323175374864268567227695n],
   ['leaf', (p) => p.leaf(1n, ATTRS, 2n), 2776230956763368546243888016381374888758253784950728652014132730560565450753n],
   [

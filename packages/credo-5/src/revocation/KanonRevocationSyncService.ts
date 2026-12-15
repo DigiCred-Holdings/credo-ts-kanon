@@ -1,5 +1,5 @@
 import type { KanonCredentialRevocationState, KanonRevocationRecord, KanonRevocationRecordContent } from './records'
-import type { FoundLeaf, KanonHolderReader, KanonPoseidon, KanonV2Client, SyncedCredential } from '@ajna-inc/kanon-sdk/v2'
+import type { KanonHolderReader, KanonPoseidon, KanonV2Client, SyncedCredential } from '@ajna-inc/kanon-sdk/v2'
 import type { AgentContext } from '@credo-ts/core'
 
 import {
@@ -25,6 +25,10 @@ export interface KanonCredentialRevocationStatus {
   state: KanonCredentialRevocationState
   leafIndex?: number
   syncedBlock?: number
+  /** Unix seconds on chain, known once the credential was synced. */
+  issuedAt?: number
+  /** Unix seconds on chain, only on a revoked credential. */
+  revokedAt?: number
   /** Why the credential failed to activate. Stored with the record. */
   error?: string
   /** Why this sync failed. Never stored, the state stays as it was. `staleHead` means the Kanon RPC is behind. */
@@ -44,6 +48,8 @@ function statusOf(record: KanonRevocationRecord): KanonCredentialRevocationStatu
     state: c.state,
     ...(c.leafIndex === undefined ? {} : { leafIndex: c.leafIndex }),
     ...(c.syncedBlock === undefined ? {} : { syncedBlock: c.syncedBlock }),
+    ...(c.issuedAt === undefined ? {} : { issuedAt: c.issuedAt }),
+    ...(c.revokedAt === undefined ? {} : { revokedAt: c.revokedAt }),
     ...(c.error === undefined ? {} : { error: c.error }),
   }
 }
@@ -57,11 +63,8 @@ function isLeafMismatch(e: unknown): e is KanonRevocationError {
 }
 
 interface LeafScan {
-  /** The first logged index whose chunk slot holds the leaf. */
-  live?: FoundLeaf
-  /** The first logged index whose slot is 0: revoked, or named by a forged log. */
-  zeroed?: FoundLeaf
-  /** The first logged index whose slot holds another leaf. */
+  index?: number
+  /** The first logged index whose slot does not hold the leaf. */
   mismatch?: number
   head: number
 }
@@ -69,7 +72,7 @@ interface LeafScan {
 /**
  * Scans LeafInserted by the cred def topic from `startBlock` to the head and checks every hit against its chunk slot,
  * so the RPC never learns the exact index (F71). Leaf values are public, so a forged log can name any index: the scan
- * keeps going past a slot that is 0 or holds another leaf and stops only at a slot that holds this leaf.
+ * stops only at a slot that holds this leaf, revoked or not.
  */
 async function scanLeafInserted(client: KanonV2Client, credDefId: string, leaf: bigint, startBlock: number): Promise<LeafScan> {
   const head = (await client.getLatestBlock()).number
@@ -78,10 +81,8 @@ async function scanLeafInserted(client: KanonV2Client, credDefId: string, leaf: 
     const to = Math.min(head, from + LOG_PAGE_BLOCKS - 1)
     for (const hit of (await client.findLeafInserted(credDefId, from, to)).filter((l) => l.leaf === leaf)) {
       const slot = (await client.getRevocationChunk(credDefId, chunkIndexOf(hit.index))).leaves[hit.index & (CHUNK_SIZE - 1)]
-      const found = { index: hit.index, blockNumber: hit.blockNumber }
-      if (slot === leaf) return { ...scan, live: found }
-      if (slot === 0n) scan.zeroed ??= found
-      else scan.mismatch ??= hit.index
+      if (slot === leaf) return { ...scan, index: hit.index }
+      scan.mismatch ??= hit.index
     }
   }
   return scan
@@ -93,7 +94,6 @@ function circuitReader(client: KanonV2Client): { reader: KanonHolderReader; circ
   const reader: KanonHolderReader = {
     getLatestBlock: () => client.getLatestBlock(),
     findLeafInserted: (credDefId, fromBlock, toBlock) => client.findLeafInserted(credDefId, fromBlock, toBlock),
-    getRevocationLeaf: (credDefId, index, blockTag) => client.getRevocationLeaf(credDefId, index, blockTag),
     getRevocationRegistryState: async (credDefId, blockTag) => {
       const state = await client.getRevocationRegistryState(credDefId, blockTag)
       circuit = state.circuit
@@ -110,7 +110,8 @@ function restartActivation(c: KanonRevocationRecordContent): void {
   delete c.syncedBlock
   delete c.root
   delete c.revEpoch
-  delete c.revokedConfirmed
+  delete c.issuedAt
+  delete c.revokedAt
   c.startBlock = c.issuedStartBlock ?? c.startBlock
   c.state = 'activating'
 }
@@ -162,16 +163,12 @@ export class KanonRevocationSyncService {
     })
   }
 
-  /** The timer skips revoked credentials once a rescan confirmed them. `includeRevoked` reads every revoked one again. */
-  public async refreshAll(
-    agentContext: AgentContext,
-    { includeRevoked = false }: { includeRevoked?: boolean } = {}
-  ): Promise<KanonCredentialRevocationStatus[]> {
-    const revoked = await findRevocationRecords(agentContext, { state: 'revoked' })
+  /** Revoked credentials too: they can still answer a request about a past date. */
+  public async refreshAll(agentContext: AgentContext): Promise<KanonCredentialRevocationStatus[]> {
     const records = [
       ...(await findRevocationRecords(agentContext, { state: 'activating' })),
       ...(await findRevocationRecords(agentContext, { state: 'active' })),
-      ...(includeRevoked ? revoked : revoked.filter((r) => r.content.revokedConfirmed !== true)),
+      ...(await findRevocationRecords(agentContext, { state: 'revoked' })),
       ...(await findRevocationRecords(agentContext, { state: 'failed' })).filter((r) => r.content.leaf !== undefined),
     ]
     const out: KanonCredentialRevocationStatus[] = []
@@ -182,7 +179,7 @@ export class KanonRevocationSyncService {
     return out
   }
 
-  /** Fresh sync right before a proof. Throws unless the credential is active and live. */
+  /** Fresh sync right before a proof. Throws without a leaf on chain. A revoked credential passes, its dates decide what it can prove. */
   public async proofMaterial(agentContext: AgentContext, credentialId: string): Promise<KanonProofMaterial> {
     return this.locked(credentialId, async () => {
       const record = await findRevocationRecord(agentContext, { credentialId })
@@ -190,8 +187,8 @@ export class KanonRevocationSyncService {
         throw new KanonRevocationError('unbound', `credential ${credentialId} has no Kanon holder commitment, it cannot prove non-revocation`)
       }
       const synced = await this.sync(agentContext, record)
-      const state = record.content.state
-      if (synced === null || state !== 'active') {
+      if (synced === null) {
+        const { state } = record.content
         const detail = record.content.error === undefined ? '' : `: ${record.content.error}`
         throw new KanonRevocationError(`credential_${state}`, `credential ${credentialId} is ${state}${detail}`)
       }
@@ -223,14 +220,13 @@ export class KanonRevocationSyncService {
   private async activate(agentContext: AgentContext, record: KanonRevocationRecord, client: KanonV2Client, leaf: bigint): Promise<boolean> {
     const c = record.content
     const scan = await scanLeafInserted(client, c.credDefId, leaf, c.startBlock)
-    const found = scan.live ?? scan.zeroed
-    if (found === undefined && scan.mismatch !== undefined) {
+    if (scan.index === undefined && scan.mismatch !== undefined) {
       c.state = 'failed'
       c.error = `revocation registration failed: leaf at index ${scan.mismatch} is not this credential's leaf`
       await updateRevocationRecord(agentContext, record)
       return false
     }
-    if (found === undefined) {
+    if (scan.index === undefined) {
       c.startBlock = Math.max(c.startBlock, scan.head - ACTIVATION_START_BLOCK_OFFSET)
       if (c.state !== 'failed' && Date.now() - (c.storedAt ?? Date.now()) > ACTIVATION_TIMEOUT_MS) {
         c.state = 'failed'
@@ -239,53 +235,32 @@ export class KanonRevocationSyncService {
       await updateRevocationRecord(agentContext, record)
       return false
     }
-    c.leafIndex = found.index
+    c.leafIndex = scan.index
     c.state = 'active'
     delete c.error
     return true
   }
 
-  /**
-   * A slot that reads 0 is final only after a later sync reads 0 again and a rescan from the request block finds no
-   * live slot for the leaf. A forged log at activation can pin a revoked index, and every honest read of it is 0.
-   */
   private async syncLeaf(
     agentContext: AgentContext,
     record: KanonRevocationRecord,
     client: KanonV2Client,
     poseidon: KanonPoseidon,
     leaf: bigint
-  ): Promise<SyncedCredential | null> {
+  ): Promise<SyncedCredential> {
     const c = record.content
-    const recheck = c.state === 'revoked' && c.revokedConfirmed !== true
-    let { synced, circuit } = await this.readLeaf(client, poseidon, c, leaf)
-    if (synced.revoked && recheck) {
-      const scan = await scanLeafInserted(client, c.credDefId, leaf, c.issuedStartBlock ?? c.startBlock)
-      if (scan.live !== undefined && scan.live.index !== c.leafIndex) {
-        c.leafIndex = scan.live.index
-        ;({ synced, circuit } = await this.readLeaf(client, poseidon, c, leaf))
-      }
-    }
+    const { reader, circuit } = circuitReader(client)
+    const synced = await syncCredential(reader, poseidon, { credDefId: c.credDefId, leafIndex: c.leafIndex as number, leaf })
     c.syncedBlock = synced.blockNumber
     c.root = synced.root.toString()
     c.revEpoch = synced.revEpoch
-    if (circuit !== undefined) c.circuit = circuit
+    c.circuit = circuit()
+    c.issuedAt = Number(synced.issuedAt)
+    if (synced.revoked) c.revokedAt = Number(synced.revokedAt)
+    else delete c.revokedAt
     c.state = synced.revoked ? 'revoked' : 'active'
-    if (synced.revoked && recheck) c.revokedConfirmed = true
-    if (!synced.revoked) delete c.revokedConfirmed
     await updateRevocationRecord(agentContext, record)
-    return synced.revoked ? null : synced
-  }
-
-  private async readLeaf(
-    client: KanonV2Client,
-    poseidon: KanonPoseidon,
-    c: KanonRevocationRecordContent,
-    leaf: bigint
-  ): Promise<{ synced: SyncedCredential; circuit: number | undefined }> {
-    const { reader, circuit } = circuitReader(client)
-    const synced = await syncCredential(reader, poseidon, { credDefId: c.credDefId, leafIndex: c.leafIndex as number, leaf })
-    return { synced, circuit: circuit() }
+    return synced
   }
 
   private async locked<T>(key: string, fn: () => Promise<T>): Promise<T> {

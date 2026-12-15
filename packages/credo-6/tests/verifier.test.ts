@@ -195,26 +195,33 @@ describe('KanonWrappedAnonCredsVerifierService (VER-002)', () => {
   const nonce = '123456789012345678901'
   const proofWords = ['1', '2', '3', '4', '5', '6', '7', '8']
 
-  function request(withReferent: boolean): VerifyProofOptions['proofRequest'] {
+  function request(withReferent: boolean, name = 'kanon_nonrev'): VerifyProofOptions['proofRequest'] {
     return {
       name: 'p',
       version: '1',
       nonce,
       requested_attributes: {
         name: { name: 'name', restrictions: [{ cred_def_id: CRED_DEF_ID }] },
-        ...(withReferent ? { kanon_nonrev: { name: 'kanon_nonrev' } } : {}),
+        ...(withReferent ? { kanon_nonrev: { name } } : {}),
       },
       requested_predicates: { adult: { name: 'age', p_type: '>=', p_value: 18, restrictions: [{ cred_def_id: CRED_DEF_ID }] } },
     } as unknown as VerifyProofOptions['proofRequest']
   }
 
   function wire(referents: string[], tag = '77'): string {
-    return encodeNonRevocationWire({ v: 1, tagSalt: '5', presentationTag: tag, entries: [{ credDefId: CRED_DEF_ID, referents, root: '9', proof: proofWords }] })
+    return encodeNonRevocationWire({ v: 2, tagSalt: '5', presentationTag: tag, entries: [{ credDefId: CRED_DEF_ID, referents, root: '9', proof: proofWords }] })
   }
 
-  function options(withReferent: boolean, value: string | undefined): VerifyProofOptions {
+  const revokedWire = encodeNonRevocationWire({
+    v: 2,
+    tagSalt: '5',
+    presentationTag: '77',
+    entries: [{ credDefId: CRED_DEF_ID, referents: ['adult', 'name'], revoked: true }],
+  })
+
+  function options(withReferent: boolean, value: string | undefined, name?: string): VerifyProofOptions {
     return {
-      proofRequest: request(withReferent),
+      proofRequest: request(withReferent, name),
       proof: {
         requested_proof: {
           revealed_attrs: { name: { sub_proof_index: 0, raw: 'Alice', encoded: '1139481716457488690172217916278103335' } },
@@ -238,6 +245,7 @@ describe('KanonWrappedAnonCredsVerifierService (VER-002)', () => {
       getCredDefAttrNames: vi.fn().mockResolvedValue(attrNames),
       getLatestBlock: vi.fn(async () => freshHead(headLagSeconds)),
       verifyNonRevocation: vi.fn().mockResolvedValue(result),
+      verifyNonRevocationAt: vi.fn().mockResolvedValue(result),
     } as unknown as Partial<KanonV2Client>
   }
 
@@ -271,6 +279,55 @@ describe('KanonWrappedAnonCredsVerifierService (VER-002)', () => {
     const verifier = new KanonWrappedAnonCredsVerifierService(inner(true), service)
     expect(await verifier.verifyProof(agentContext, options(withReferent, value))).toBe(false)
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining(`VER-002 failed: ${reason}::${CRED_DEF_ID}`))
+  })
+
+  const DATED = 'kanon_nonrev_at:1700000000'
+
+  it('checks a dated request at the date in the saved request, never as a check for now', async () => {
+    const client = chain('OK')
+    const { agentContext, service } = fakeContext(client)
+    const verifier = new KanonWrappedAnonCredsVerifierService(inner(true), service)
+    expect(await verifier.verifyProof(agentContext, options(true, wire(['adult', 'name']), DATED))).toBe(true)
+    expect(client.verifyNonRevocationAt).toHaveBeenCalledWith(CRED_DEF_ID, 1_700_000_000n, expect.objectContaining({ root: 9n }), expect.objectContaining({ number: 42 }))
+    expect(client.verifyNonRevocation).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['the proof is not for that date', DATED, wire(['adult', 'name']), 'kanon_rev_invalid'],
+    ['a dated request is answered with a revoked entry', DATED, revokedWire, 'kanon_rev_missing'],
+    ['our own request is malformed', 'kanon_nonrev_at:0', wire(['adult', 'name']), 'kanon_rev_request'],
+  ])('rejects when %s', async (_name, name, value, reason) => {
+    const client = chain('PROOF_INVALID')
+    const { agentContext, service, logger } = fakeContext(client)
+    const verifier = new KanonWrappedAnonCredsVerifierService(inner(true), service)
+    expect(await verifier.verifyProof(agentContext, options(true, value, name))).toBe(false)
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining(`VER-002 failed: ${reason}::${CRED_DEF_ID}`))
+    expect(client.verifyNonRevocation).not.toHaveBeenCalled()
+  })
+
+  it.each(['reject', 'warn'] as const)('a credential shared as revoked never passes, authorizationCheck %s', async (authorizationCheck) => {
+    const client = chain('OK')
+    const { agentContext, service, logger } = fakeContext(client, { authorizationCheck })
+    const verifier = new KanonWrappedAnonCredsVerifierService(inner(true), service)
+    expect(await verifier.verifyProof(agentContext, options(true, revokedWire))).toBe(false)
+    expect(logger.warn).toHaveBeenCalledTimes(1)
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`VER-002 failed: kanon_revoked::${CRED_DEF_ID}: [^;]*$`)))
+    expect(client.verifyNonRevocation).not.toHaveBeenCalled()
+
+    vi.spyOn(service, 'client').mockRejectedValue(new KanonV2Error('rpcUnavailable', 'down'))
+    expect(await verifier.verifyProof(agentContext, options(true, revokedWire))).toBe(false)
+  })
+
+  it('a dated request with no did:kanon credential in the answer fails, one for now passes without a chain read', async () => {
+    const client = chain('OK')
+    const { agentContext, service, logger } = fakeContext(client)
+    const verifier = new KanonWrappedAnonCredsVerifierService(inner(true), service)
+    const answered = (name: string): VerifyProofOptions => ({ ...proofOptions([INDY_CRED_DEF]), proofRequest: request(true, name) })
+    expect(await verifier.verifyProof(agentContext, answered(DATED))).toBe(false)
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('VER-002 failed: kanon_rev_missing::-'))
+    vi.mocked(service.client).mockClear()
+    expect(await verifier.verifyProof(agentContext, answered('kanon_nonrev'))).toBe(true)
+    expect(service.client).not.toHaveBeenCalled()
   })
 
   it('rejects an rpc head more than 30 s old in VER-001, before any authorization or revocation read', async () => {
