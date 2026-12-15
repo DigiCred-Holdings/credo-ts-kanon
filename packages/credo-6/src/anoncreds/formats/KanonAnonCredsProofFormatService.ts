@@ -2,6 +2,7 @@ import type { KanonCredentialRevocationState } from '../../revocation/records'
 import type {
   AnonCredsCredentialsForProofRequest,
   AnonCredsDidCommProofFormat,
+  AnonCredsProof,
   AnonCredsProofRequest,
   AnonCredsSelectedCredentials,
 } from '@credo-ts/anoncreds'
@@ -17,6 +18,7 @@ import type {
   DidCommProofFormatCreateReturn,
   DidCommProofFormatGetCredentialsForRequestOptions,
   DidCommProofFormatGetCredentialsForRequestReturn,
+  DidCommProofFormatProcessPresentationOptions,
   DidCommProofFormatSelectCredentialsForRequestOptions,
   DidCommProofFormatSelectCredentialsForRequestReturn,
 } from '@credo-ts/didcomm'
@@ -34,7 +36,15 @@ import {
   DidCommProofsModuleConfig,
 } from '@credo-ts/didcomm'
 
-import { PENDING_NONREV_VALUE, hasNonRevReferent, withNonRevReferent, withoutNonRevReferent } from '../../revocation/proofRequest'
+import { KanonModuleConfig } from '../../KanonModuleConfig'
+import {
+  PENDING_NONREV_VALUE,
+  hasNonRevReferent,
+  pastDateCredDefs,
+  refusePastDate,
+  withNonRevReferent,
+  withoutNonRevReferent,
+} from '../../revocation/proofRequest'
 import { findRevocationRecord } from '../../revocation/records'
 
 type Format = AnonCredsDidCommProofFormat
@@ -150,6 +160,7 @@ export class KanonAnonCredsProofFormatService extends AnonCredsDidCommProofForma
   ): Promise<DidCommProofFormatCreateReturn> {
     const anoncreds = options.proofFormats.anoncreds
     if (anoncreds === undefined) return super.createRequest(agentContext, options)
+    refusePastDate(anoncreds)
     return super.createRequest(agentContext, {
       ...options,
       proofFormats: {
@@ -163,10 +174,21 @@ export class KanonAnonCredsProofFormatService extends AnonCredsDidCommProofForma
   public override async acceptProposal(agentContext: AgentContext, options: DidCommProofFormatAcceptProposalOptions<Format>): Promise<DidCommProofFormatCreateReturn> {
     const created = await super.acceptProposal(agentContext, options)
     const request = created.attachment.getDataAsJson<AnonCredsProofRequest>()
+    refusePastDate(request, options.proofRecord.createdAt)
     return {
       ...created,
       attachment: rebuiltAttachment(created.attachment, { ...request, requested_attributes: withNonRevReferent(request.requested_attributes ?? {}) }),
     }
+  }
+
+  /** The exchange's creation time is the request time, so a request for now can be answered later. */
+  public override async processPresentation(agentContext: AgentContext, options: DidCommProofFormatProcessPresentationOptions): Promise<boolean> {
+    if (!(await super.processPresentation(agentContext, options))) return false
+    const request = options.requestAttachment.getDataAsJson<AnonCredsProofRequest>()
+    const failed = pastDateCredDefs(request, options.attachment.getDataAsJson<AnonCredsProof>(), options.proofRecord.createdAt)
+    if (failed.length === 0) return true
+    agentContext.config.logger.warn(`kanon: VER-002 failed: ${failed.map((id) => `kanon_rev_past_date::${id}`).join('; ')}`)
+    return agentContext.dependencyManager.resolve(KanonModuleConfig).authorizationCheck === 'warn'
   }
 
   // A proposal never carries kanon_nonrev and the request always does, so both compare without it.

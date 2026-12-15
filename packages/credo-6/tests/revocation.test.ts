@@ -264,6 +264,68 @@ describe('KanonAnonCredsProofFormatService', () => {
     expect(a.getDataAsJson<AnonCredsProofRequest>().requested_attributes).toEqual({ name: { name: 'name' }, kanon_nonrev: { name: 'kanon_nonrev' } })
   })
 
+  describe('a past date', () => {
+    const INDY = 'WgWxqztrNooG92RXvxSTWv:3:CL:20:tag'
+    const CREATED = 1_700_000_000
+    const record = { createdAt: new Date(CREATED * 1000) } as DidCommProofExchangeRecord
+    const past = { from: 0, to: CREATED - 61 }
+    const now = { from: 0, to: CREATED - 60 }
+    type Interval = { from: number; to: number }
+    const dated = (credDefId: string | undefined, own?: Interval, top?: Interval): AnonCredsProofRequest => ({
+      name: 'p',
+      version: '1',
+      nonce: '1',
+      requested_attributes: {},
+      requested_predicates: {
+        age: { name: 'age', p_type: '>=', p_value: 18, ...(credDefId && { restrictions: [{ cred_def_id: credDefId }] }), ...(own && { non_revoked: own }) },
+      },
+      ...(top && { non_revoked: top }),
+    })
+
+    afterEach(() => {
+      vi.restoreAllMocks()
+    })
+
+    it('is refused when the request is made, for did:kanon only', async () => {
+      const { ctx } = holderContext()
+      const create = (anoncreds: AnonCredsProofRequest): Promise<unknown> =>
+        new KanonAnonCredsProofFormatService().createRequest(ctx.agentContext, { proofRecord: record, proofFormats: { anoncreds } })
+      const refused = /requested_predicates\.age asks for non-revocation at a past date \(non_revoked\.to 1699999939\)/
+      await expect(create(dated(CRED_DEF_ID, past))).rejects.toThrow(refused)
+      expect(() => prepareKanonProofRequest(dated(CRED_DEF_ID, undefined, past))).toThrow(refused)
+      const current = { from: 0, to: Math.floor(Date.now() / 1000) }
+      for (const ok of [dated(CRED_DEF_ID), dated(CRED_DEF_ID, current, past), dated(INDY, past, past), dated(undefined, past)]) {
+        await expect(create(ok)).resolves.toBeDefined()
+      }
+    })
+
+    it('is refused in a proposal, against the time the proposal arrived', async () => {
+      const { ctx } = holderContext()
+      const accept = (proposal: AnonCredsProofRequest): Promise<unknown> =>
+        new KanonAnonCredsProofFormatService().acceptProposal(ctx.agentContext, { proofRecord: record, proposalAttachment: attachment(proposal) })
+      await expect(accept(dated(CRED_DEF_ID, past))).rejects.toThrow(/past date/)
+      await expect(accept(dated(CRED_DEF_ID, now))).resolves.toBeDefined()
+    })
+
+    it.each([
+      ['rejects a did:kanon credential the request did not name', CRED_DEF_ID, dated(undefined, undefined, past), false],
+      ['accepts a request for now answered later', CRED_DEF_ID, dated(undefined, undefined, now), true],
+      ['accepts other methods', INDY, dated(undefined, undefined, past), true],
+    ])('verification %s', async (_name, credDefId, asked, verified) => {
+      const { ctx } = holderContext()
+      ctx.registered.set(KanonModuleConfig, new KanonModuleConfig(BASE_OPTIONS))
+      vi.spyOn(AnonCredsDidCommProofFormatService.prototype, 'processPresentation').mockResolvedValue(true)
+      const proof = { identifiers: [{ schema_id: 's', cred_def_id: credDefId }], requested_proof: { predicates: { age: { sub_proof_index: 0 } } } }
+      const options = { proofRecord: record, requestAttachment: attachment(asked), attachment: attachment(proof) }
+      const service = new KanonAnonCredsProofFormatService()
+      expect(await service.processPresentation(ctx.agentContext, options)).toBe(verified)
+      if (verified) return
+      expect(ctx.logger.warn).toHaveBeenCalledWith(`kanon: VER-002 failed: kanon_rev_past_date::${CRED_DEF_ID}`)
+      ctx.registered.set(KanonModuleConfig, new KanonModuleConfig({ ...BASE_OPTIONS, authorizationCheck: 'warn' }))
+      expect(await service.processPresentation(ctx.agentContext, options)).toBe(true)
+    })
+  })
+
   it('auto-selection: stock Credo throws on kanon_nonrev, the Kanon service selects and marks it pending', async () => {
     const { ctx, asked } = holderContext()
     await expect(
