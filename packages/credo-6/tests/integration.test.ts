@@ -47,7 +47,7 @@ import {
   AnonCredsVerifierServiceSymbol,
 } from '@credo-ts/anoncreds'
 import { AskarModule } from '@credo-ts/askar'
-import { Agent, ConsoleLogger, DidsModule, JsonEncoder, LogLevel } from '@credo-ts/core'
+import { Agent, ConsoleLogger, DidsModule, JsonEncoder } from '@credo-ts/core'
 import { DidCommAttachment, DidCommAttachmentData } from '@credo-ts/didcomm'
 import { agentDependencies } from '@credo-ts/node'
 import { Interface, JsonRpcProvider, Network, Wallet, encodeBase64, parseEther, toUtf8Bytes } from 'ethers'
@@ -220,7 +220,7 @@ describe.skipIf(DEPLOYMENT === undefined || !HAVE_ARTIFACTS)('kanon v2 and KNR-2
     })
     const base = { chainId: Number(deployment.chainId), resolverRegistryAddress: deployment.resolverRegistry, vdr }
     const holderRevocation = { prover, syncIntervalMs: 0 }
-    verifierLogger = new ConsoleLogger(LogLevel.off)
+    verifierLogger = new ConsoleLogger()
     vi.spyOn(verifierLogger, 'warn')
     issuer = makeAgent('issuer', { ...base, rpcUrls: [holderUrl('issuer')], privateKey: issuerKey.privateKey, revocation: { syncIntervalMs: 0 } })
     holderA = makeAgent('holder-a', { ...base, rpcUrls: [holderUrl('holder-a')], revocation: holderRevocation })

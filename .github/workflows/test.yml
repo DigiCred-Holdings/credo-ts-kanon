@@ -20,6 +20,9 @@ jobs:
       fail-fast: false
       matrix:
         package: [credo-5, credo-6]
+        include:
+          - package: credo-6
+            credo: 0.7.0
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,6 +55,9 @@ jobs:
       - run: npm run build
         working-directory: sdk
       - run: pnpm install --frozen-lockfile
+        working-directory: credo-ts-kanon/packages/${{ matrix.package }}
+      - if: matrix.credo
+        run: pnpm add -D @credo-ts/{anoncreds,askar,core,didcomm,node}@${{ matrix.credo }} @hyperledger/anoncreds-{nodejs,shared}@^0.4.0
         working-directory: credo-ts-kanon/packages/${{ matrix.package }}
       - run: pnpm exec tsc --noEmit
         working-directory: credo-ts-kanon/packages/${{ matrix.package }}

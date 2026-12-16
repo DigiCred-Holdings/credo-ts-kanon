@@ -40,19 +40,19 @@
   },
   "dependencies": {
     "@ajna-inc/kanon-sdk": "file:../../../sdk",
-    "@credo-ts/anoncreds": "^0.6.1",
-    "@credo-ts/core": "^0.6.1",
-    "@credo-ts/didcomm": "^0.6.1",
     "ethers": "^6.13.0"
   },
   "peerDependencies": {
-    "@credo-ts/anoncreds": "^0.6.1",
-    "@credo-ts/core": "^0.6.1",
-    "@credo-ts/didcomm": "^0.6.1",
-    "@hyperledger/anoncreds-shared": "^0.3.4"
+    "@credo-ts/anoncreds": "^0.6.1 || ^0.7.0",
+    "@credo-ts/core": "^0.6.1 || ^0.7.0",
+    "@credo-ts/didcomm": "^0.6.1 || ^0.7.0",
+    "@hyperledger/anoncreds-shared": "^0.3.4 || ^0.4.0"
   },
   "devDependencies": {
+    "@credo-ts/anoncreds": "^0.6.1",
     "@credo-ts/askar": "^0.6.1",
+    "@credo-ts/core": "^0.6.1",
+    "@credo-ts/didcomm": "^0.6.1",
     "@credo-ts/node": "^0.6.1",
     "@hyperledger/anoncreds-nodejs": "^0.3.4",
     "@hyperledger/anoncreds-shared": "^0.3.4",

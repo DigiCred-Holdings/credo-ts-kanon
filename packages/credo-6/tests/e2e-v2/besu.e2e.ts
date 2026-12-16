@@ -49,7 +49,7 @@ import {
   AnonCredsModule,
 } from '@credo-ts/anoncreds'
 import { AskarModule } from '@credo-ts/askar'
-import { Agent, ConsoleLogger, DidsModule, JsonEncoder, LogLevel } from '@credo-ts/core'
+import { Agent, ConsoleLogger, DidsModule, JsonEncoder } from '@credo-ts/core'
 import {
   DidCommAttachment,
   DidCommAttachmentData,
@@ -176,7 +176,7 @@ class CapturingLogger extends ConsoleLogger {
   public readonly warnings: string[] = []
   public readonly errors: string[] = []
   public constructor() {
-    super(LogLevel.off)
+    super()
   }
   public override warn(message: string): void {
     this.warnings.push(message)

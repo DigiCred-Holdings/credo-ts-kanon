@@ -7,7 +7,7 @@
 
 Credo plugin for the Kanon v2 AnonCreds VDR: one private Besu chain hosting many VDRs. It drops into a Credo agent without changes to `@credo-ts/anoncreds` or `anoncreds-rs`, and follows `contracts/docs/v2/CLIENT-SPEC.md`.
 
-> **Credo-ts 0.6.x build.** This package (`0.6.x`) targets `@credo-ts/core ^0.6.1` and its KMS API. For Credo-ts 0.5.x use `@ajna-inc/kanon@^0.5`.
+> **Credo-ts 0.6.x and 0.7.x build.** This package (`0.6.x`) targets `@credo-ts/core ^0.6.1 || ^0.7.0` and its KMS API. For Credo-ts 0.5.x use `@ajna-inc/kanon@^0.5`.
 
 What's inside:
 
@@ -26,7 +26,7 @@ pnpm add @ajna-inc/kanon@^0.6 ethers
 
 > The v2 code is not on npm yet. The `0.5.x` and `0.6.x` versions published today are v1. Until v2 is released, build both this package and `@ajna-inc/kanon-sdk` from source.
 
-Peer dependencies: `@credo-ts/core ^0.6.1`, `@credo-ts/anoncreds ^0.6.1`, `@credo-ts/didcomm ^0.6.1`, `@hyperledger/anoncreds-shared ^0.3.4`. Holders that prove KNR-2 in Node also need `snarkjs` and `circomlibjs` (optional dependencies of the sdk). Verifiers that check revocable `did:kanon` credentials need `circomlibjs` too, or `revocation.poseidon`, otherwise VER-002 rejects them as `kanon_rev_invalid`.
+Peer dependencies: `@credo-ts/core`, `@credo-ts/anoncreds` and `@credo-ts/didcomm` at `^0.6.1 || ^0.7.0`, and `@hyperledger/anoncreds-shared` at `^0.3.4` for Credo 0.6 or `^0.4.0` for 0.7. The host agent installs them. Holders that prove KNR-2 in Node also need `snarkjs` and `circomlibjs` (optional dependencies of the sdk). Verifiers that check revocable `did:kanon` credentials need `circomlibjs` too, or `revocation.poseidon`, otherwise VER-002 rejects them as `kanon_rev_invalid`.
 
 ## Usage
 

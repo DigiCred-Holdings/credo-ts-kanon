@@ -8,7 +8,7 @@ import type { DidCommProofExchangeRecord } from '@credo-ts/didcomm'
 import { uuidV4 } from '@ajna-inc/kanon-sdk/v2'
 import { AnonCredsDidCommProofFormatService, AnonCredsHolderServiceSymbol, AnonCredsModule } from '@credo-ts/anoncreds'
 import { AskarModule, AskarStoreManager } from '@credo-ts/askar'
-import { Agent, ConsoleLogger, LogLevel } from '@credo-ts/core'
+import { Agent, ConsoleLogger } from '@credo-ts/core'
 import { DidCommAutoAcceptProof, DidCommHttpOutboundTransport, DidCommModule, DidCommProofState, DidCommProofV2Protocol } from '@credo-ts/didcomm'
 import { DidCommHttpInboundTransport, agentDependencies } from '@credo-ts/node'
 
@@ -38,7 +38,7 @@ async function until(check: () => Promise<boolean>): Promise<void> {
 async function startAgent(name: string): Promise<RefusalAgent> {
   const port = await freePort()
   const agent = new Agent({
-    config: { logger: new ConsoleLogger(LogLevel.off), allowInsecureHttpUrls: true },
+    config: { logger: new ConsoleLogger(), allowInsecureHttpUrls: true },
     dependencies: agentDependencies,
     modules: {
       askar: new AskarModule({

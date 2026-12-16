@@ -7,7 +7,7 @@ The repo holds two parallel builds of the same plugin, one per Credo-ts major:
 | Folder | Credo-ts | npm dist-tag | Latest version |
 |---|---|---|---|
 | [`packages/credo-5`](./packages/credo-5/) | `@credo-ts/core ^0.5.17` | `credo-5` | `0.5.x` |
-| [`packages/credo-6`](./packages/credo-6/) | `@credo-ts/core ^0.6.1` | `credo-6` + `latest` | `0.6.x` |
+| [`packages/credo-6`](./packages/credo-6/) | `@credo-ts/core ^0.6.1 \|\| ^0.7.0` | `credo-6` + `latest` | `0.6.x` |
 
 Both publish under the same npm name: **`@ajna-inc/kanon`**. Pick the one that matches the Credo-ts version the host agent is built against.
 
@@ -18,7 +18,7 @@ For Credo-ts 0.5.x agents:
 pnpm add @ajna-inc/kanon@^0.5 ethers
 ```
 
-For Credo-ts 0.6.x agents:
+For Credo-ts 0.6.x and 0.7.x agents:
 ```bash
 pnpm add @ajna-inc/kanon@^0.6 ethers
 ```
