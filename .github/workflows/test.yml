@@ -19,8 +19,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [credo-5, credo-6]
         include:
+          - package: credo-5
+          - package: credo-6
           - package: credo-6
             credo: 0.7.0
     steps:
