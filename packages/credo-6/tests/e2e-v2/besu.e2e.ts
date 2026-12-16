@@ -10,7 +10,12 @@ import type {
   CreateProofOptions,
 } from '@credo-ts/anoncreds'
 import type { AgentContext } from '@credo-ts/core'
-import type { DidCommProofExchangeRecord, DidCommProofFormatAcceptRequestOptions, DidCommProofFormatCreateReturn } from '@credo-ts/didcomm'
+import type {
+  DidCommProofExchangeRecord,
+  DidCommProofFormatAcceptRequestOptions,
+  DidCommProofFormatCreateReturn,
+  DidCommProofFormatProcessOptions,
+} from '@credo-ts/didcomm'
 import type { KanonCircuitInput, KanonProof, KanonProver, NonRevocationProofEntry } from '@ajna-inc/kanon-sdk/v2'
 
 import { randomBytes } from 'node:crypto'
@@ -79,6 +84,7 @@ import {
   KanonModule,
   OriginalAnonCredsHolderServiceSymbol,
   type KanonProofVerifier,
+  type KanonSelectedCredentials,
   toSnarkjsProof,
 } from '../../src'
 import { findRevocationRecord } from '../../src/revocation/records'
@@ -234,8 +240,16 @@ interface Party {
 
 // A wallet that borrows a SNARK sends its revoked credential on purpose, which Kanon auto-selection refuses to pick.
 class BorrowingProofFormat extends KanonAnonCredsProofFormatService {
-  public constructor(private readonly borrowing: () => boolean) {
+  public constructor(
+    private readonly borrowing: () => boolean,
+    private readonly asksPerson: () => boolean
+  ) {
     super()
+  }
+
+  public override async processRequest(agentContext: AgentContext, options: DidCommProofFormatProcessOptions): Promise<void> {
+    await super.processRequest(agentContext, options)
+    if (this.asksPerson()) options.proofRecord.autoAcceptProof = DidCommAutoAcceptProof.Never
   }
 
   public override async acceptRequest(
@@ -314,6 +328,7 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
   let credoPlain: Party
   let credoLag: Party
   let aliceBorrow: BorrowFn | undefined
+  let aliceAsksPerson = false
 
   const schemaUuid = uuidV4()
   const schemaAttrs = ['name', 'degree', 'age']
@@ -519,13 +534,39 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
     verified: boolean | null
     reason: string
     nonRev?: string
+    presExId?: string
+    revealedName?: string
   }
 
-  async function verifyAcapy(verifier: 'verifier' | 'verifier-lag', holder: Party, request: ReturnType<typeof diplomaRequest>, prepared = true): Promise<Outcome> {
+  interface Ask {
+    /** Unix seconds. Left out asks about now. */
+    asOf?: number
+    nonce?: string
+    /** What the person at the holder does with a request that is not accepted automatically. */
+    answer?: (proofExchangeRecordId: string) => Promise<unknown>
+  }
+
+  async function receivedRequest(holder: Party, threadId: string): Promise<string> {
+    return until(`${holder.name} receives the proof request`, async () => {
+      const [r] = await holder.agent.didcomm.proofs.findAllByQuery({ threadId })
+      return r?.state === DidCommProofState.RequestReceived ? r.id : undefined
+    }, 30_000)
+  }
+
+  async function verifyAcapy(
+    verifier: 'verifier' | 'verifier-lag',
+    holder: Party,
+    request: ReturnType<typeof diplomaRequest>,
+    prepared = true,
+    ask: Ask = {}
+  ): Promise<Outcome> {
     const { acapyConnId } = await connectAcapy(holder, verifier)
     let proofRequest: unknown = request
     if (prepared) {
-      const p = await acapy<{ proof_request: unknown }>(verifier, 'POST', '/did-kanon/v2/proof-request/prepare', { proof_request: request })
+      const p = await acapy<{ proof_request: unknown }>(verifier, 'POST', '/did-kanon/v2/proof-request/prepare', {
+        proof_request: ask.nonce === undefined ? request : { ...request, nonce: ask.nonce },
+        as_of: ask.asOf,
+      })
       check(p.status === 200, `prepare: ${p.text}`)
       proofRequest = p.body.proof_request
     }
@@ -536,6 +577,7 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
       auto_remove: false,
     })
     check(sent.status === 200, `send-request: ${sent.text}`)
+    if (ask.answer !== undefined) await ask.answer(await receivedRequest(holder, sent.body.thread_id))
     try {
       return await until(`ACA-Py ${verifier} result`, async () => {
         const r = await acapy<{ state: string; verified?: string; verified_msgs?: string[]; error_msg?: string; by_format?: { pres?: { anoncreds?: AnonCredsProof } } }>(
@@ -545,8 +587,14 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
         )
         if (r.body.state === 'abandoned') return { verified: false, reason: `abandoned: ${r.body.error_msg ?? ''}` }
         if (r.body.verified === undefined) return undefined
-        const nonRev = r.body.by_format?.pres?.anoncreds?.requested_proof?.self_attested_attrs?.kanon_nonrev
-        return { verified: r.body.verified === 'true', reason: (r.body.verified_msgs ?? []).join(' | '), nonRev }
+        const shown = r.body.by_format?.pres?.anoncreds?.requested_proof
+        return {
+          verified: r.body.verified === 'true',
+          reason: (r.body.verified_msgs ?? []).join(' | '),
+          nonRev: shown?.self_attested_attrs?.kanon_nonrev,
+          presExId: sent.body.pres_ex_id,
+          revealedName: shown?.revealed_attrs?.name?.raw,
+        }
       }, 90_000)
     } catch (err) {
       const holderRecords = await holder.agent.didcomm.proofs.findAllByQuery({ threadId: sent.body.thread_id })
@@ -554,10 +602,16 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
     }
   }
 
-  async function verifyCredo(verifier: Party, holder: Party, request: ReturnType<typeof diplomaRequest>, timeoutMs = 90_000): Promise<Outcome> {
+  async function verifyCredo(verifier: Party, holder: Party, request: ReturnType<typeof diplomaRequest>, timeoutMs = 90_000, ask: Ask = {}): Promise<Outcome> {
     const connectionId = await connectCredo(holder, verifier)
     const before = verifier.logger.warnings.length
-    const rec = await verifier.agent.didcomm.proofs.requestProof({ connectionId, protocolVersion: 'v2', proofFormats: { anoncreds: request } })
+    const anoncredsRequest = ask.asOf === undefined ? request : verifier.agent.modules.kanon.prepareProofRequest(request, { asOf: BigInt(ask.asOf) })
+    const nonceSource = verifier.agent.dependencyManager.resolve<AnonCredsHolderService>(AnonCredsHolderServiceSymbol)
+    const fixedNonce = ask.nonce === undefined ? undefined : vi.spyOn(nonceSource, 'generateNonce').mockReturnValue(ask.nonce)
+    const rec = await verifier.agent.didcomm.proofs
+      .requestProof({ connectionId, protocolVersion: 'v2', proofFormats: { anoncreds: anoncredsRequest } })
+      .finally(() => fixedNonce?.mockRestore())
+    if (ask.answer !== undefined) await ask.answer(await receivedRequest(holder, rec.threadId))
     try {
       const done = await until(`${verifier.name} result`, async () => {
         const r = await verifier.agent.didcomm.proofs.getById(rec.id)
@@ -565,18 +619,55 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
         return undefined
       }, timeoutMs)
       const reason = verifier.logger.warnings.slice(before).filter((w) => w.includes('VER-')).join(' | ') || done.errorMessage || ''
-      let nonRev: string | undefined
+      let shown: AnonCredsProof['requested_proof'] | undefined
       try {
         const fd = await verifier.agent.didcomm.proofs.getFormatData(rec.id)
-        nonRev = (fd.presentation as { anoncreds?: AnonCredsProof } | undefined)?.anoncreds?.requested_proof?.self_attested_attrs?.kanon_nonrev
+        shown = (fd.presentation as { anoncreds?: AnonCredsProof } | undefined)?.anoncreds?.requested_proof
       } catch {
-        nonRev = undefined
+        shown = undefined
       }
-      return { verified: done.isVerified === true, reason, nonRev }
+      return { verified: done.isVerified === true, reason, nonRev: shown?.self_attested_attrs?.kanon_nonrev, revealedName: shown?.revealed_attrs?.name?.raw }
     } catch (err) {
       const holderRecords = await holder.agent.didcomm.proofs.findAllByQuery({ threadId: rec.threadId })
       return { verified: null, reason: `no verification result (${String(err)}); holder state ${holderRecords[0]?.state ?? 'none'}: ${holderRecords[0]?.errorMessage ?? holder.logger.errors.at(-1) ?? ''}` }
     }
+  }
+
+  const datedVerifiers: Array<[string, (holder: Party, request: ReturnType<typeof diplomaRequest>, ask: Ask) => Promise<Outcome>]> = [
+    ['ACA-Py', (holder, request, ask) => verifyAcapy('verifier', holder, request, true, ask)],
+    ['Credo', (holder, request, ask) => verifyCredo(credoVerifier, holder, request, 90_000, ask)],
+  ]
+
+  async function presentationStatus(presExId: string | undefined): Promise<{ ok: boolean; status: string | null }> {
+    const r = await acapy<{ ok: boolean; status: string | null }>('verifier', 'POST', `/did-kanon/v2/presentations/${presExId}/check`)
+    check(r.status === 200, `presentation check: ${r.text}`)
+    return r.body
+  }
+
+  function accept(holder: Party, anoncreds?: KanonSelectedCredentials): (proofExchangeRecordId: string) => Promise<unknown> {
+    return (proofExchangeRecordId) =>
+      holder.agent.didcomm.proofs.acceptRequest({ proofExchangeRecordId, proofFormats: anoncreds === undefined ? undefined : { anoncreds } })
+  }
+
+  /** Tries to accept, keeps the holder's error code in `codes` and then declines. */
+  function refusedThenDeclined(holder: Party, codes: string[], shareRevoked?: string[]): (proofExchangeRecordId: string) => Promise<unknown> {
+    return async (proofExchangeRecordId) => {
+      try {
+        await accept(holder, shareRevoked === undefined ? undefined : await selectRevoked(holder, proofExchangeRecordId, shareRevoked))(proofExchangeRecordId)
+        codes.push('accepted')
+      } catch (err) {
+        codes.push((err as { code?: string }).code ?? String(err))
+        await holder.agent.didcomm.proofs.declineRequest({ proofExchangeRecordId, sendProblemReport: true })
+      }
+    }
+  }
+
+  async function selectRevoked(holder: Party, proofExchangeRecordId: string, shareRevoked: string[]): Promise<KanonSelectedCredentials> {
+    const { proofFormats } = await holder.agent.didcomm.proofs.selectCredentialsForRequest({
+      proofExchangeRecordId,
+      proofFormats: { anoncreds: { filterByNonRevocationRequirements: false } },
+    })
+    return { ...(proofFormats.anoncreds as KanonSelectedCredentials), shareRevoked }
   }
 
   function expectOutcome(note: (s: string) => void, label: string, o: Outcome, verified: boolean, reason?: RegExp): void {
@@ -638,7 +729,7 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
       const logger = new CapturingLogger()
       return { name, agent: makeAgent(name, port, rpcUrl, format, logger, holderProver), logger }
     }
-    alice = mk('alice', 8680, `${PIN_PROXY}/alice`, new BorrowingProofFormat(() => aliceBorrow !== undefined), prover)
+    alice = mk('alice', 8680, `${PIN_PROXY}/alice`, new BorrowingProofFormat(() => aliceBorrow !== undefined, () => aliceAsksPerson), prover)
     bob = mk('bob', 8681, `${PIN_PROXY}/bob`, kanonFormat, prover)
     carol = mk('carol', 8682, `${PIN_PROXY}/carol`, kanonFormat, prover)
     credoVerifier = mk('credo-verifier', 8683, `${PIN_PROXY}/credo-verifier`, kanonFormat)
@@ -1033,6 +1124,138 @@ describe.skipIf(env === undefined)('KNR-2 cross-stack e2e on Besu QBFT (REVOCATI
         expectOutcome(note, 'Bob (A) on Credo with the larger tree', await verifyCredo(credoVerifier, bob, req), true)
       } finally {
         writer.destroy()
+      }
+    })
+
+    const dates = async (label: string): Promise<{ issuedAt: number; revokedAt?: number }> => {
+      const c = issued[label]
+      need(c?.index !== undefined, `${label} issued`)
+      const [s] = await c.holder.agent.modules.kanon.syncRevocation(c.credentialId)
+      check(s?.issuedAt !== undefined && s.syncError === undefined, `${label} synced with its dates`)
+      return { issuedAt: s.issuedAt as number, revokedAt: s.revokedAt }
+    }
+    const revokedDates = async (): Promise<{ issuedAt: number; revokedAt: number }> => {
+      need(revokedAt !== undefined, 'Alice revoked')
+      const d = await dates('A-alice')
+      check(d.revokedAt !== undefined && d.revokedAt > d.issuedAt + 1, 'a revoke date after the issue date')
+      return d as { issuedAt: number; revokedAt: number }
+    }
+    const iso = (seconds: number): string => new Date(seconds * 1000).toISOString().replace('.000Z', 'Z')
+
+    await scenario('S20', '(i) a revoked credential proves it was not revoked on an earlier date, on both verifiers', async (note) => {
+      const d = await revokedDates()
+      const onIssuer = await revocationState('A', issued['A-alice'].credExId)
+      check(onIssuer.revoked_at === d.revokedAt, 'issuer and holder read the same revoke date')
+      note(`A-alice issued ${iso(d.issuedAt)}, revoked ${iso(d.revokedAt)}`)
+      const req = diplomaRequest(credDefIds.A as string)
+      for (const asOf of [d.issuedAt, d.revokedAt - 1]) {
+        for (const [name, verify] of datedVerifiers) {
+          const o = await verify(alice, req, { asOf, answer: accept(alice) })
+          expectOutcome(note, `revoked Alice as of ${iso(asOf)} on ${name}`, o, true)
+          const wire = Buffer.from(o.nonRev as string, 'base64url').toString('utf8')
+          check(!wire.includes(String(asOf)) && !wire.includes(String(d.revokedAt)), 'the holder value names no date')
+          if (o.presExId === undefined) continue
+          const shown = await presentationStatus(o.presExId)
+          note(`ACA-Py shows: ${shown.status}`)
+          check(shown.ok && shown.status === `no revocation recorded as of ${iso(asOf)}`, 'exact wording for a passed date')
+        }
+      }
+    })
+
+    await scenario('S21', '(j) auto accept never answers a dated request, the person does', async (note) => {
+      const req = diplomaRequest(credDefIds.A as string)
+      const asOf = (await dates('A-bob')).issuedAt + 1
+      for (const [name, verify] of datedVerifiers) {
+        const waits = async (proofId: string): Promise<void> => {
+          const later = await verify(bob, req, {})
+          const held = await bob.agent.didcomm.proofs.getById(proofId)
+          note(`${name}: a later request for now was answered by auto accept (verified=${String(later.verified)}), the dated one is ${held.state}`)
+          check(later.verified === true && held.state === DidCommProofState.RequestReceived, 'the dated request still waits')
+          await accept(bob)(proofId)
+        }
+        expectOutcome(note, `Bob as of ${iso(asOf)} on ${name}, accepted by hand`, await verify(bob, req, { asOf, answer: waits }), true)
+      }
+    })
+
+    await scenario('S22', '(k) the holder refuses a date after the revoke, a date before the issue, and now. A future date is refused when asked', async (note) => {
+      const d = await revokedDates()
+      const req = diplomaRequest(credDefIds.A as string)
+      const aliceId = issued['A-alice'].credentialId
+      const refusals: Array<[string, number, string, string[] | undefined]> = [
+        ['the revoke second', d.revokedAt, 'credential_revoked', undefined],
+        ['a minute after the revoke', d.revokedAt + 60, 'credential_revoked', undefined],
+        ['the revoke second, share anyway', d.revokedAt, 'credential_revoked', [aliceId]],
+        ['the second before the issue', d.issuedAt - 1, 'not_issued_yet', undefined],
+      ]
+      for (const [name, verify] of datedVerifiers) {
+        for (const [what, asOf, code, share] of refusals) {
+          const codes: string[] = []
+          const o = await verify(alice, req, { asOf, answer: refusedThenDeclined(alice, codes, share) })
+          expectOutcome(note, `${what} on ${name}, holder ${codes[0]}`, o, false, /abandoned/)
+          check(codes[0] === code, `holder refuses with ${code}`)
+        }
+        expectOutcome(note, `now on ${name}, by default`, await verify(alice, req, {}), false, /abandoned: .*revoked/)
+      }
+      const future = Math.floor(Date.now() / 1000) + 3600
+      const prepared = await acapy('verifier', 'POST', '/did-kanon/v2/proof-request/prepare', { proof_request: req, as_of: future })
+      let code = 'none'
+      try {
+        credoVerifier.agent.modules.kanon.prepareProofRequest(req, { asOf: BigInt(future) })
+      } catch (err) {
+        code = (err as { code?: string }).code ?? String(err)
+      }
+      note(`a date in an hour: ACA-Py ${prepared.status}, Credo ${code}`)
+      check(prepared.status >= 400 && prepared.status < 500 && code === 'as_of_in_future', 'a future date is refused by both verifiers')
+    })
+
+    let sharedRevoked: string | undefined
+    await scenario('S23', '(l) the holder shares a revoked credential anyway: verified=false with kanon_revoked on both verifiers', async (note) => {
+      await revokedDates()
+      const req = diplomaRequest(credDefIds.A as string)
+      aliceAsksPerson = true
+      try {
+        for (const [name, verify] of datedVerifiers) {
+          const codes: string[] = []
+          const refused = await verify(alice, req, { answer: refusedThenDeclined(alice, codes, []) })
+          expectOutcome(note, `picked by hand without share anyway on ${name}, holder ${codes[0]}`, refused, false, /abandoned/)
+          check(codes[0] === 'credential_revoked', 'picking the credential alone does not share it')
+
+          const share = async (id: string): Promise<unknown> => accept(alice, await selectRevoked(alice, id, [issued['A-alice'].credentialId]))(id)
+          const o = await verify(alice, req, { answer: share })
+          expectOutcome(note, `share anyway on ${name}`, o, false, /kanon_revoked/)
+          check(!/kanon_rev_/.test(o.reason) && o.revealedName === 'Alice', 'revoked is the only failure and the attributes came along')
+          sharedRevoked = o.nonRev
+          if (o.presExId === undefined) continue
+          const shown = await presentationStatus(o.presExId)
+          note(`ACA-Py shows: ${shown.status}, ok=${shown.ok}`)
+          check(!shown.ok && shown.status === 'revoked', 'shown as revoked, never ok')
+        }
+      } finally {
+        aliceAsksPerson = false
+      }
+    })
+
+    await scenario('S24', '(m) a dated proof replayed for another date or for now fails on both verifiers, with the nonce held equal', async (note) => {
+      const d = await revokedDates()
+      const req = diplomaRequest(credDefIds.A as string)
+      const asOf = d.revokedAt - 1
+      const answer = accept(alice)
+      for (const [name, verify] of datedVerifiers) {
+        const nonce = BigInt(`0x${randomBytes(9).toString('hex')}`).toString()
+        const original = await verify(alice, req, { asOf, nonce, answer })
+        expectOutcome(note, `${name} original as of ${iso(asOf)}`, original, true)
+        aliceBorrow = async () => original.nonRev as string
+        try {
+          expectOutcome(note, `${name} same value, same date`, await verify(alice, req, { asOf, nonce, answer }), true)
+          expectOutcome(note, `${name} same value, one second earlier`, await verify(alice, req, { asOf: asOf - 1, nonce, answer }), false, /kanon_rev_invalid/)
+          expectOutcome(note, `${name} same value, the revoke second`, await verify(alice, req, { asOf: d.revokedAt, nonce, answer }), false, /kanon_rev_invalid/)
+          expectOutcome(note, `${name} same value, now`, await verify(alice, req, { nonce }), false, /kanon_rev_invalid/)
+          if (sharedRevoked === undefined) continue
+          aliceBorrow = async () => sharedRevoked as string
+          expectOutcome(note, `${name} a revoked entry on a dated request`, await verify(alice, req, { asOf, nonce, answer }), false, /kanon_rev_missing/)
+        } finally {
+          aliceBorrow = undefined
+        }
       }
     })
 
