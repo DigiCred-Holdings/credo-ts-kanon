@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: didkanon/sdk
-          ref: b90ff5076bada637a5fb4623ddd20f56e96e4ba6 # didkanon/sdk#2
+          ref: 20d44c3f85402870af219711f675b9c88a12a65d # didkanon/sdk#2
           path: sdk
       - uses: actions/checkout@v4
         with:

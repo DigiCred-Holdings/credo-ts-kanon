@@ -2,7 +2,7 @@
   "name": "@ajna-inc/kanon",
   "main": "build/index.js",
   "types": "build/index.d.ts",
-  "version": "0.5.4",
+  "version": "0.5.5-beta.0",
   "files": [
     "build",
     "README.md",
