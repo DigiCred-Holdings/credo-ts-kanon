@@ -1,10 +1,9 @@
 import type { KanonPoseidon, KanonProver } from '@ajna-inc/kanon-sdk/v2'
 
-import { SnarkjsKanonProver, isUuidV4, isValidVdrName } from '@ajna-inc/kanon-sdk/v2'
+import { SnarkjsKanonProver, isAllowedRpcUrl, isUuidV4, isValidVdrName } from '@ajna-inc/kanon-sdk/v2'
 import { isAddress } from 'ethers'
 
 const ARTIFACT_URL_RE = /^(https:\/\/\S+|http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/\S*)?)$/
-const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
 
 export type KanonAuthorizationCheckMode = 'reject' | 'warn'
 
@@ -63,17 +62,6 @@ const REMOVED_OPTIONS = [
 ] as const
 
 const PRIVATE_KEY_RE = /^0x[0-9a-fA-F]{64}$/
-
-function isAllowedRpcUrl(url: string, allowInsecure: boolean): boolean {
-  let parsed: URL
-  try {
-    parsed = new URL(url)
-  } catch {
-    return false
-  }
-  if (parsed.protocol === 'https:') return true
-  return parsed.protocol === 'http:' && (allowInsecure || LOOPBACK_HOSTS.has(parsed.hostname))
-}
 
 export class KanonModuleConfig {
   private readonly options: Readonly<KanonModuleConfigOptions>

@@ -22,12 +22,12 @@
     "build": "pnpm run clean && pnpm run compile",
     "clean": "rimraf ./build",
     "compile": "tsc -p tsconfig.build.json",
-    "prepublishOnly": "pnpm run build",
+    "prepublishOnly": "node ../../scripts/check-publishable-deps.mjs && pnpm run build",
     "test": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js",
     "prepack": "npmvc attest --registry https://npmvc.com"
   },
   "dependencies": {
-    "@ajna-inc/kanon-sdk": "file:../../../sdk",
+    "@ajna-inc/kanon-sdk": "npm:@veridid/kanon-sdk@2.0.0-beta.0",
     "@credo-ts/anoncreds": "^0.5.17",
     "@credo-ts/core": "^0.5.17",
     "ethers": "^6.13.0"
@@ -66,6 +66,9 @@
     "vdr"
   ],
   "pnpm": {
+    "overrides": {
+      "@ajna-inc/kanon-sdk": "file:../../../sdk"
+    },
     "onlyBuiltDependencies": [
       "@2060.io/ffi-napi",
       "@2060.io/ref-napi",

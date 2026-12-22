@@ -35,11 +35,11 @@
     "clean": "rimraf ./build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "prepublishOnly": "pnpm run build",
+    "prepublishOnly": "node ../../scripts/check-publishable-deps.mjs && pnpm run build",
     "prepack": "npmvc attest --registry https://npmvc.com"
   },
   "dependencies": {
-    "@ajna-inc/kanon-sdk": "file:../../../sdk",
+    "@ajna-inc/kanon-sdk": "npm:@veridid/kanon-sdk@2.0.0-beta.0",
     "ethers": "^6.13.0"
   },
   "peerDependencies": {
@@ -76,6 +76,9 @@
     "vdr"
   ],
   "pnpm": {
+    "overrides": {
+      "@ajna-inc/kanon-sdk": "file:../../../sdk"
+    },
     "onlyBuiltDependencies": [
       "@2060.io/ffi-napi",
       "@2060.io/ref-napi",

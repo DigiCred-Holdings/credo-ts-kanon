@@ -180,6 +180,7 @@ export class KanonWrappedAnonCredsVerifierService implements AnonCredsVerifierSe
   ): Promise<boolean> {
     const failures: string[] = []
     let ok = false
+    let sdkRevoked = false
     const presentation = options.proof as unknown as AnonCredsPresentationLike
     const client = await this.connect(failures, 'kanon_rev_rpc: ')
     if (client !== undefined) {
@@ -192,15 +193,18 @@ export class KanonWrappedAnonCredsVerifierService implements AnonCredsVerifierSe
           { head, authorizeAt }
         )
         ok = result.ok
-        if (!result.ok && result.reason !== 'kanon_revoked') failures.push(`${result.reason}::${result.credDefId}: ${result.message}`)
+        if (!result.ok) {
+          sdkRevoked = result.reason === 'kanon_revoked'
+          failures.push(`${result.reason}::${result.credDefId}: ${result.message}`)
+        }
       } catch (error) {
         failures.push(`kanon_rev_invalid: ${message(error)}`)
       }
     }
     if (ok) return true
     const revoked = declaredRevoked(presentation)
-    if (!asksPastDate(options.proofRequest)) failures.push(...revoked.map((id) => `kanon_revoked::${id}: the holder shared a revoked credential`))
-    return this.outcome(agentContext, 'VER-002', failures, revoked.length === 0)
+    if (!sdkRevoked && !asksPastDate(options.proofRequest)) failures.push(...revoked.map((id) => `kanon_revoked::${id}: the holder shared a revoked credential`))
+    return this.outcome(agentContext, 'VER-002', failures, !sdkRevoked && revoked.length === 0)
   }
 
   // KNR-2 rides in the AnonCreds `kanon_nonrev` referent, which a W3C presentation cannot carry.

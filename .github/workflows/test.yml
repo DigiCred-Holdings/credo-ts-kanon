@@ -28,11 +28,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: credo-ts-kanon
-      # Both packages depend on file:../../../sdk, and the sdk build imports typechain types from ../contracts.
+      # pnpm.overrides links both packages to file:../../../sdk, and the sdk build imports typechain types from ../contracts.
       - uses: actions/checkout@v4
         with:
           repository: didkanon/sdk
-          ref: 20d44c3f85402870af219711f675b9c88a12a65d # didkanon/sdk#2
+          ref: ed424e0b29970803a59b7bf799238c0e76440cdb # didkanon/sdk#2
           path: sdk
       - uses: actions/checkout@v4
         with:
@@ -59,6 +59,8 @@ jobs:
         working-directory: credo-ts-kanon/packages/${{ matrix.package }}
       - if: matrix.credo
         run: pnpm add -D @credo-ts/{anoncreds,askar,core,didcomm,node}@${{ matrix.credo }} @hyperledger/anoncreds-{nodejs,shared}@^0.4.0
+        working-directory: credo-ts-kanon/packages/${{ matrix.package }}
+      - run: node ../../scripts/check-publishable-deps.mjs
         working-directory: credo-ts-kanon/packages/${{ matrix.package }}
       - run: pnpm exec tsc --noEmit
         working-directory: credo-ts-kanon/packages/${{ matrix.package }}

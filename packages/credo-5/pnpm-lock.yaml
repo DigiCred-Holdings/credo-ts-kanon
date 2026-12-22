@@ -4,6 +4,9 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+overrides:
+  '@ajna-inc/kanon-sdk': file:../../../sdk
+
 importers:
 
   .:

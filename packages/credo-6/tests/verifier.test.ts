@@ -318,6 +318,18 @@ describe('KanonWrappedAnonCredsVerifierService (VER-002)', () => {
     expect(await verifier.verifyProof(agentContext, options(true, revokedWire))).toBe(false)
   })
 
+  it.each(['reject', 'warn'] as const)('kanon_revoked from the sdk fails on its own, authorizationCheck %s', async (authorizationCheck) => {
+    const { agentContext, service, logger } = fakeContext(chain('OK'), { authorizationCheck })
+    const verifier = new KanonWrappedAnonCredsVerifierService(inner(true), service)
+    const shared = options(true, undefined)
+    let reads = 0
+    const readOnce = { get kanon_nonrev(): string { return reads++ === 0 ? revokedWire : '' } }
+    shared.proof.requested_proof.self_attested_attrs = readOnce
+    expect(await verifier.verifyProof(agentContext, shared)).toBe(false)
+    expect(reads).toBeGreaterThan(1)
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining(`VER-002 failed: kanon_revoked::${CRED_DEF_ID}`))
+  })
+
   it('a dated request with no did:kanon credential in the answer fails, one for now passes without a chain read', async () => {
     const client = chain('OK')
     const { agentContext, service, logger } = fakeContext(client)

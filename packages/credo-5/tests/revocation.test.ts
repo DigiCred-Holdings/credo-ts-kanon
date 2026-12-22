@@ -1004,7 +1004,7 @@ describe('KanonRevocationSyncService', () => {
     expect(stored(store).circuit).toBe(7)
     await sync.refresh(ctx.agentContext, 'cred-1')
     expect(stored(store).circuit).toBe(1)
-    expect(client.getRevocationRegistryState.mock.calls.every((c) => c[1] === 12_000)).toBe(true)
+    expect(client.getRevocationRegistryState.mock.calls.every((c) => (c[1] as { number: number }).number === 12_000)).toBe(true)
   })
 
   it('F73: a credential failed on a leaf mismatch at activation recovers once the RPC answers honestly', async () => {

@@ -23,8 +23,8 @@ For Credo-ts 0.6.x and 0.7.x agents:
 pnpm add @ajna-inc/kanon@^0.6 ethers
 ```
 
-`@ajna-inc/kanon-sdk` (its `v2` entry point) is pulled in transitively. During development both packages link the sibling `../sdk` checkout with `file:`.
-> The v2 code is not on npm yet. The `0.5.x` and `0.6.x` versions published today are v1. Until v2 is released, build both this package and `@ajna-inc/kanon-sdk` from source.
+`@ajna-inc/kanon-sdk` (its `v2` entry point) is pulled in transitively. It is an npm alias of the published `@veridid/kanon-sdk`. During development `pnpm.overrides` links the sibling `../sdk` checkout instead.
+> The `0.5.x` and `0.6.x` versions of `@ajna-inc/*` on npm are v1. v2 is on npm as a beta of `@veridid/kanon` and `@veridid/kanon-sdk`.
 
 
 ## What ships
