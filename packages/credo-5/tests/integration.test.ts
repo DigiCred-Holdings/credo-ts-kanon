@@ -12,7 +12,7 @@ import type {
   AnonCredsSelectedCredentials,
 } from '@credo-ts/anoncreds'
 import type { ProofExchangeRecord } from '@credo-ts/core'
-import type { KanonV2Client } from '@ajna-inc/kanon-sdk/v2'
+import type { KanonV2Client } from '@veridid/kanon-sdk/v2'
 
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
@@ -36,7 +36,7 @@ import {
   syncCredential,
   terminateSnarkjs,
   uuidV4,
-} from '@ajna-inc/kanon-sdk/v2'
+} from '@veridid/kanon-sdk/v2'
 import {
   AnonCredsHolderServiceSymbol,
   AnonCredsIssuerServiceSymbol,

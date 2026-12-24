@@ -10,9 +10,9 @@ import type {
   DidUpdateResult,
 } from '@credo-ts/core'
 
-import type { DidServiceInput } from '@ajna-inc/kanon-sdk/v2'
+import type { DidServiceInput } from '@veridid/kanon-sdk/v2'
 
-import { DID_STATUS_BY_GOVERNANCE, KanonV2Error, isKanonReadError, parseDid } from '@ajna-inc/kanon-sdk/v2'
+import { DID_STATUS_BY_GOVERNANCE, KanonV2Error, isKanonReadError, parseDid } from '@veridid/kanon-sdk/v2'
 import { DidCommV1Service, DidDocumentRole, DidRecord, DidRepository, IndyAgentService, KeyType } from '@credo-ts/core'
 
 import { kanonErrorReason, rootWriter } from '../ledger'

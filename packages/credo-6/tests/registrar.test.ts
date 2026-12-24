@@ -1,4 +1,4 @@
-import { DID_STATUS_BY_GOVERNANCE, KanonV2Error, ed25519PublicKeyMultibase } from '@ajna-inc/kanon-sdk/v2'
+import { DID_STATUS_BY_GOVERNANCE, KanonV2Error, ed25519PublicKeyMultibase } from '@veridid/kanon-sdk/v2'
 import { DidDocument, DidDocumentService, DidRepository, JsonTransformer, Kms } from '@credo-ts/core'
 
 import { KanonDidRegistrar } from '../src/dids'

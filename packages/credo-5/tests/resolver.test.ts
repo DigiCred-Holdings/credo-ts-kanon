@@ -1,7 +1,7 @@
-import type { DidResolution, KanonV2Client } from '@ajna-inc/kanon-sdk/v2'
+import type { DidResolution, KanonV2Client } from '@veridid/kanon-sdk/v2'
 import type { ParsedDid } from '@credo-ts/core'
 
-import { buildDidDocument, fragmentToBytes32 } from '@ajna-inc/kanon-sdk/v2'
+import { buildDidDocument, fragmentToBytes32 } from '@veridid/kanon-sdk/v2'
 import { DidCommV1Service, DidDocument, DidDocumentService } from '@credo-ts/core'
 
 import { KanonDidResolver } from '../src/dids'
