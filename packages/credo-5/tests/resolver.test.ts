@@ -81,6 +81,15 @@ describe('KanonDidResolver', () => {
     expect(result.didResolutionMetadata).toEqual({ contentType: 'application/did+ld+json' })
   })
 
+  it('shows alsoKnownAs in the stored order, and leaves it out when the chain has none', async () => {
+    const alsoKnownAs = ['did:web:b.example', 'https://a.example/']
+    const base = resolution()
+    const linked = await resolveWith(vi.fn().mockResolvedValue({ ...base, didDocument: { ...base.didDocument, alsoKnownAs } }))
+    expect(linked.didDocument?.alsoKnownAs).toEqual(alsoKnownAs)
+    expect(linked.didDocument?.toJSON()).toMatchObject({ alsoKnownAs })
+    expect((await resolveWith(vi.fn().mockResolvedValue(base))).didDocument?.toJSON()).not.toHaveProperty('alsoKnownAs')
+  })
+
   it.each(['invalidDid', 'notFound', 'internalError'] as const)('passes the %s error through', async (error) => {
     const result = await resolveWith(vi.fn().mockResolvedValue({ error, message: 'm' }))
     expect(result.didDocument).toBeNull()

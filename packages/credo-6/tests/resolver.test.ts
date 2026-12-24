@@ -81,6 +81,16 @@ describe('KanonDidResolver', () => {
     expect(result.didDocument?.service?.map((s) => s.type)).toEqual(['DIDCommMessaging'])
   })
 
+  it('shows alsoKnownAs in the stored order, and leaves it out when the chain has none', async () => {
+    const alsoKnownAs = ['did:web:b.example', 'https://a.example/']
+    const linked = { ...resolution, didDocument: { ...resolution.didDocument, alsoKnownAs } }
+    const { agentContext } = fakeContext({ resolveDid: vi.fn().mockResolvedValueOnce(linked).mockResolvedValueOnce(resolution) })
+    const { didDocument } = await resolver.resolve(agentContext, DID)
+    expect(didDocument?.alsoKnownAs).toEqual(alsoKnownAs)
+    expect(didDocument?.toJSON()).toMatchObject({ alsoKnownAs })
+    expect((await resolver.resolve(agentContext, DID)).didDocument?.toJSON()).not.toHaveProperty('alsoKnownAs')
+  })
+
   it('resolves a deactivated DID with its state in the metadata', async () => {
     const deactivated: DidResolution = {
       ...resolution,

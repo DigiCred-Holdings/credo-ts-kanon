@@ -117,6 +117,18 @@ describe('KanonDidRegistrar', () => {
       expect(repo.update).not.toHaveBeenCalled()
     })
 
+    it.each([[['did:web:a.example']], [[]]])('refuses alsoKnownAs %j before any key or transaction', async (alsoKnownAs) => {
+      const updateDid = vi.fn()
+      const { ctx, repo } = updateContext(updateDid)
+      const didDocument = credoDoc(OLD_KEY)
+      didDocument.alsoKnownAs = alsoKnownAs
+      const result = await registrar.update(ctx.agentContext, { did: DID, didDocument })
+      expect(result.didState).toMatchObject({ state: 'failed', reason: expect.stringMatching(/^unsupportedAlsoKnownAs: /) })
+      expect(updateDid).not.toHaveBeenCalled()
+      expect((ctx.agentContext as unknown as { wallet: { createKey: ReturnType<typeof vi.fn> } }).wallet.createKey).not.toHaveBeenCalled()
+      expect(repo.update).not.toHaveBeenCalled()
+    })
+
     it('only updates DIDs in the configured VDR', async () => {
       const updateDid = vi.fn()
       const { ctx } = updateContext(updateDid)

@@ -275,6 +275,31 @@ describe.skipIf(DEPLOYMENT === undefined || !HAVE_ARTIFACTS)('kanon v2 and KNR-2
     expect((await verifier.dids.resolve(`did:kanon:org:0x${'ab'.repeat(32)}`)).didResolutionMetadata.error).toBe('invalidDid')
   })
 
+  it('shows alsoKnownAs from the chain, refuses it in update, and a key rotation keeps the list', async () => {
+    type Doc = NonNullable<Awaited<ReturnType<typeof verifier.dids.resolve>>['didDocument']>
+    const read = async (): Promise<Doc> => (await verifier.dids.resolve(did)).didDocument as Doc
+    expect((await read()).toJSON()).not.toHaveProperty('alsoKnownAs')
+
+    const alsoKnownAs = ['did:web:b.example', 'https://a.example/']
+    const client = await issuerClient()
+    await client.setAlsoKnownAs(orgUuid, alsoKnownAs)
+    const didDocument = await read()
+    expect(didDocument.toJSON()).toMatchObject({ alsoKnownAs })
+
+    const key = didDocument.verificationMethod?.[0]?.publicKeyMultibase
+    expect((await issuer.dids.update({ did, didDocument })).didState).toMatchObject({ state: 'failed', reason: expect.stringMatching(/^unsupportedAlsoKnownAs: /) })
+    expect((await read()).verificationMethod?.[0]?.publicKeyMultibase).toBe(key)
+
+    didDocument.alsoKnownAs = undefined
+    expect((await issuer.dids.update({ did, didDocument })).didState).toMatchObject({ state: 'finished', didDocument: { alsoKnownAs } })
+    const rotated = await read()
+    expect(rotated.alsoKnownAs).toEqual(alsoKnownAs)
+    expect(rotated.verificationMethod?.[0]?.publicKeyMultibase).not.toBe(key)
+
+    await client.setAlsoKnownAs(orgUuid, [])
+    expect((await read()).toJSON()).not.toHaveProperty('alsoKnownAs')
+  })
+
   it('refuses writes from a read-only agent', async () => {
     const r = await verifier.modules.anoncreds.registerSchema({ schema: { issuerId: did, name: 'x', version: '1', attrNames: ['a'] }, options: {} })
     expect(r.schemaState).toMatchObject({ state: 'failed', reason: expect.stringMatching(/^noSigner/) })
